@@ -1,0 +1,7 @@
+{
+  "dut_id": "<exact product_serial>",
+  "recovery": "ready",
+  "backend": "pmu_pseudo_nmi",
+  "cpu": 1,
+  "max_irqoff_ms": 1000
+}

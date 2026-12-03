@@ -23,11 +23,17 @@ TESTS_PASSED=0
 TESTS_FAILED=0
 TESTS_SKIPPED=0
 TESTS_WARNING=0
+READ_INCONCLUSIVE=0
 
 # Configuration
 VERBOSE=0
 SPECIFIC_BUS=""
 TEST_LEVEL=3  # Default to level 3 (basic read testing)
+TEGRA410_I2C_SYSFS_ROOT="${TEGRA410_I2C_SYSFS_ROOT:-/sys}"
+READ_BUS=()
+READ_ADDR=()
+READ_REG=()
+DETECTED_BUSES=()
 
 # Expected ACPI ID for Tegra410
 TEGRA410_ACPI_ID="NVDA2017"
@@ -81,7 +87,7 @@ check_t410_platform() {
     print_result INFO "Checking T410 (Vera) platform..."
     local t410_soc_id="jep106:036b:0410"
 
-    for soc_dir in /sys/devices/soc*; do
+    for soc_dir in "${TEGRA410_I2C_SYSFS_ROOT}"/devices/soc*; do
         [ -f "$soc_dir/soc_id" ] || continue
         local soc_id
         soc_id=$(cat "$soc_dir/soc_id" 2>/dev/null)
@@ -98,7 +104,7 @@ check_t410_platform() {
 check_tools() {
     local missing_tools=0
     
-    for tool in i2cdetect i2cget i2cdump; do
+    for tool in i2cdetect i2cget i2cdump journalctl; do
         if ! command -v "$tool" &> /dev/null; then
             print_result FAIL "Required tool not found: $tool"
             missing_tools=1
@@ -106,7 +112,7 @@ check_tools() {
     done
     
     if [ $missing_tools -eq 1 ]; then
-        print_color "$RED" "Please install i2c-tools: sudo apt-get install i2c-tools"
+        print_color "$RED" "Please install the missing i2c-tools and journal utilities"
         exit 1
     fi
     
@@ -117,17 +123,18 @@ check_tools() {
 find_tegra410_buses() {
     local buses=()
     
-    # Method 1: Check sysfs for ACPI ID
-    for i2c_dev in /sys/bus/i2c/devices/i2c-*; do
-        if [ -e "$i2c_dev/firmware_node/path" ]; then
-            local acpi_path
-            acpi_path=$(cat "$i2c_dev/firmware_node/path" 2>/dev/null)
-            if [[ "$acpi_path" == *"$TEGRA410_ACPI_ID"* ]]; then
+    # Method 1: Check ACPI HID or modalias; firmware_node/path is a namespace path, not a HID
+    for i2c_dev in "${TEGRA410_I2C_SYSFS_ROOT}"/bus/i2c/devices/i2c-*; do
+        local attribute identifier
+        for attribute in hid modalias; do
+            identifier="$i2c_dev/firmware_node/$attribute"
+            if [ -f "$identifier" ] && grep -q "$TEGRA410_ACPI_ID" "$identifier" 2>/dev/null; then
                 local bus_num
                 bus_num=$(basename "$i2c_dev" | sed 's/i2c-//')
                 buses+=("$bus_num")
+                break
             fi
-        fi
+        done
     done
     
     # Method 2: Check i2cdetect -l output
@@ -143,12 +150,75 @@ find_tegra410_buses() {
         done < <(i2cdetect -l 2>/dev/null)
     fi
     
-    # Return unique sorted bus numbers
-    printf '%s\n' "${buses[@]}" | sort -u
+    # Return unique sorted bus numbers without inventing an empty bus element
+    if [ ${#buses[@]} -gt 0 ]; then
+        printf '%s\n' "${buses[@]}" | sort -u
+    fi
+}
+
+parse_read_targets() {
+    local buses=("$@")
+    local raw="${TEGRA410_I2C_READ_TARGETS:-}"
+    READ_BUS=()
+    READ_ADDR=()
+    READ_REG=()
+    [ -n "$raw" ] || return 0
+
+    if [[ "$raw" =~ [[:space:]] ]]; then
+        print_result FAIL "Read targets must be single-line comma-separated entries without whitespace"
+        return 1
+    fi
+    if [[ "$raw" == ,* || "$raw" == *, || "$raw" == *,,* ]]; then
+        print_result FAIL "Read target list contains an empty entry"
+        return 1
+    fi
+    local entries=()
+    IFS=',' read -r -a entries <<< "$raw"
+    local entry bus_text addr_text reg_text bus addr reg key known known_bus
+    local -A seen=()
+    for entry in "${entries[@]}"; do
+        if [[ ! "$entry" =~ ^([0-9]{1,6}):(0[xX][0-9a-fA-F]{1,2}):(0[xX][0-9a-fA-F]{1,2})$ ]]; then
+            print_result FAIL "Invalid read target '$entry'; expected bus:0xaddr:0xregister"
+            return 1
+        fi
+        bus_text="${BASH_REMATCH[1]}"
+        addr_text="${BASH_REMATCH[2],,}"
+        reg_text="${BASH_REMATCH[3],,}"
+        bus=$((10#$bus_text))
+        addr=$((16#${addr_text#0x}))
+        reg=$((16#${reg_text#0x}))
+        if [ "$addr" -lt 3 ] || [ "$addr" -gt 119 ]; then
+            print_result FAIL "Read target address must use the normal 7-bit range 0x03..0x77: $entry"
+            return 1
+        fi
+
+        known=0
+        for known_bus in "${buses[@]}"; do
+            if [ "$bus" = "$known_bus" ]; then
+                known=1
+                break
+            fi
+        done
+        if [ "$known" -ne 1 ]; then
+            print_result FAIL "Read target bus $bus is not a detected Tegra410 bus"
+            return 1
+        fi
+
+        key="$bus:$addr:$reg"
+        if [ -n "${seen[$key]:-}" ]; then
+            print_result FAIL "Duplicate read target: $entry"
+            return 1
+        fi
+        seen[$key]=1
+        READ_BUS+=("$bus")
+        READ_ADDR+=("$addr")
+        READ_REG+=("$reg")
+    done
 }
 
 # Level 1: Basic bus detection
 test_level1_detection() {
+    DETECTED_BUSES=()
     print_color "$BLUE" "\n=== Level 1: Bus Detection ==="
     
     # Test: i2cdetect -l works
@@ -171,14 +241,12 @@ test_level1_detection() {
         return 1
     fi
     
+    DETECTED_BUSES=("${buses[@]}")
     print_result PASS "Found ${#buses[@]} Tegra410 I2C bus(es): ${buses[*]}"
-    
-    # Display bus information (to stderr so it doesn't interfere with return value)
+
+    # Display bus information to stderr without encoding control data in stdout
     print_color "$BLUE" "\nI2C Bus Information:" >&2
     i2cdetect -l | grep -E "$(IFS=\|; echo "${buses[*]/#/i2c-}")" >&2
-    
-    # Return buses for other tests (only this, nothing else)
-    echo "${buses[@]}"
     return 0
 }
 
@@ -214,7 +282,12 @@ test_level2_scanning() {
         
         # Count detected devices (not "--" or "UU")
         local device_count
-        device_count=$(echo "$scan_output" | grep -oE '[0-9a-f]{2}' | grep -vE '^(00|01|02|03|04|05|06|07|UU)$' | grep -c '^' || true)
+        local device_entry
+        local device_entries=()
+        while IFS= read -r device_entry; do
+            device_entries+=("$device_entry")
+        done < <(printf '%s\n' "$scan_output" | grep -oE ' [0-9a-f]{2}( |$)')
+        device_count=${#device_entries[@]}
         
         if [ "$device_count" -gt 0 ]; then
             print_result PASS "i2c-$bus: Scan completed, $device_count device(s) detected"
@@ -238,98 +311,81 @@ test_level2_scanning() {
     return 0
 }
 
-# Level 3: Basic read operations
+# Level 3: Read only explicitly allowlisted bus/address/register targets
 test_level3_read() {
     local buses=("$@")
     print_color "$BLUE" "\n=== Level 3: Read Operations ==="
-    
-    if [ ${#buses[@]} -eq 0 ]; then
-        print_result SKIP "No buses to test"
+
+    if [ ${#buses[@]} -eq 0 ] || [ ${#READ_BUS[@]} -eq 0 ]; then
+        print_result SKIP "No explicit safe read targets; set TEGRA410_I2C_READ_TARGETS=bus:0xaddr:0xregister"
+        READ_INCONCLUSIVE=1
         return 0
     fi
-    
+
     local read_tested=0
     local read_success=0
-    
-    for bus in "${buses[@]}"; do
-        # Find devices on this bus
-        local devices
-        devices=$(i2cdetect -y -r "$bus" 2>/dev/null | grep -oE ' [0-9a-f]{2} ' | tr -d ' ' | grep -vE '^(UU)$')
-        
-        if [ -z "$devices" ]; then
-            [ $VERBOSE -eq 1 ] && print_result SKIP "i2c-$bus: No devices to read from"
-            continue
+    local index bus addr reg read_output read_result
+    for index in "${!READ_BUS[@]}"; do
+        bus="${READ_BUS[$index]}"
+        addr="${READ_ADDR[$index]}"
+        reg="${READ_REG[$index]}"
+        [ $VERBOSE -eq 1 ] && print_color "$BLUE" "Reading allowlisted i2c-$bus address 0x$(printf '%02x' "$addr") register 0x$(printf '%02x' "$reg")..."
+
+        read_output=$(i2cget -y "$bus" "$addr" "$reg" 2>&1)
+        read_result=$?
+        ((read_tested++))
+        if [ "$read_result" -eq 0 ] && [[ "$read_output" =~ ^0x[0-9a-fA-F]{1,2}$ ]]; then
+            print_result PASS "i2c-$bus: allowlisted read from 0x$(printf '%02x' "$addr") register 0x$(printf '%02x' "$reg") succeeded (value: $read_output)"
+            ((read_success++))
+        else
+            print_result WARN "i2c-$bus: allowlisted read from 0x$(printf '%02x' "$addr") register 0x$(printf '%02x' "$reg") was inconclusive: $read_output"
         fi
-        
-        # Try reading from each device
-        for addr in $devices; do
-            local addr_dec=$((16#$addr))
-            
-            [ $VERBOSE -eq 1 ] && print_color "$BLUE" "Attempting read from i2c-$bus address 0x$addr..."
-            
-            # Try reading a byte
-            local read_output
-            read_output=$(i2cget -y "$bus" "$addr_dec" 0x00 2>&1)
-            local read_result=$?
-            
-            ((read_tested++))
-            
-            if [ $read_result -eq 0 ]; then
-                print_result PASS "i2c-$bus: Read from 0x$addr succeeded (value: $read_output)"
-                ((read_success++))
-            else
-                # Some devices may not respond to address 0x00, this is not necessarily a driver failure
-                [ $VERBOSE -eq 1 ] && print_result WARN "i2c-$bus: Read from 0x$addr failed (device may not support this register)"
-            fi
-        done
     done
-    
-    if [ $read_tested -eq 0 ]; then
-        print_result WARN "No devices available to test read operations"
-        return 0
-    fi
-    
-    if [ $read_success -gt 0 ]; then
-        print_result PASS "Read operations: $read_success/$read_tested successful"
-        return 0
+
+    if [ "$read_success" -eq "$read_tested" ] && [ "$read_tested" -gt 0 ]; then
+        print_result PASS "Read operations: $read_success/$read_tested allowlisted targets successful"
     else
-        print_result WARN "Read operations: No successful reads (devices may not support test register)"
-        return 0
+        print_result SKIP "Read coverage is inconclusive: $read_success/$read_tested allowlisted targets succeeded"
+        READ_INCONCLUSIVE=1
     fi
 }
 
-# Check kernel logs for I2C errors
+# Check one current-boot snapshot for I2C errors
 test_kernel_logs() {
     print_color "$BLUE" "\n=== Kernel Log Analysis ==="
-    
-    # Check for I2C initialization messages
-    # Use journalctl to avoid dmesg ring buffer issues
+
+    local kernel_log
+    if ! kernel_log=$(journalctl -k -b0 --no-pager 2>&1); then
+        print_result FAIL "Cannot collect current-boot I2C kernel log: $kernel_log"
+        return 1
+    fi
+
     local init_msgs
-    init_msgs=$(journalctl -k -b0 -g "$TEGRA410_ACPI_ID|i2c.*tegra" --no-pager 2>/dev/null | grep -i "probe\|init\|register" | tail -10)
+    init_msgs=$(printf '%s\n' "$kernel_log" | grep -iE "$TEGRA410_ACPI_ID|i2c.*tegra" | grep -iE "probe|init|register" | tail -10)
     if [ -n "$init_msgs" ]; then
         print_result INFO "I2C driver initialization messages found"
         [ $VERBOSE -eq 1 ] && echo "$init_msgs"
     fi
-    
-    # Check for errors
+
     local error_msgs
-    error_msgs=$(journalctl -k -b0 -g "i2c" --no-pager 2>/dev/null | grep -iE "error|timeout|arbitration|fail" | grep -v "i2c read failed" | tail -10)
+    error_msgs=$(printf '%s\n' "$kernel_log" | grep -iE "i2c" | grep -iE "error|timeout|timed[ -]out|arbitration|fail" | tail -10)
     if [ -n "$error_msgs" ]; then
-        print_result WARN "I2C error messages found in kernel log:"
+        print_result FAIL "Critical I2C error messages found in the current boot log:"
         echo "$error_msgs"
     else
-        print_result PASS "No critical I2C errors in kernel log"
+        print_result PASS "No critical I2C errors in the current boot log"
     fi
-    
-    # Check DMA status (should NOT be enabled for Tegra410)
+
     local dma_msgs
-    dma_msgs=$(journalctl -k -b0 -g "i2c.*dma" --no-pager 2>/dev/null | tail -5)
-    if echo "$dma_msgs" | grep -iq "dma.*support.*not.*available\|dma.*not.*supported"; then
+    dma_msgs=$(printf '%s\n' "$kernel_log" | grep -iE "i2c.*dma")
+    local dma_enabled_msgs
+    dma_enabled_msgs=$(printf '%s\n' "$dma_msgs" | grep -iE "dma.*(enable|init)" | grep -ivE "not[[:space:]]+(enabled|initialized)|init(ialization)?[[:space:]]+(skipped|disabled)|enablement[[:space:]]+(disabled|skipped)")
+    if [ -n "$dma_enabled_msgs" ]; then
+        print_result FAIL "DMA appears to be enabled (expected disabled for Tegra410)"
+        echo "$dma_enabled_msgs"
+    elif echo "$dma_msgs" | grep -iq "dma.*support.*not.*available\|dma.*not.*supported"; then
         print_result PASS "DMA correctly disabled for Tegra410"
         [ $VERBOSE -eq 1 ] && echo "$dma_msgs"
-    elif echo "$dma_msgs" | grep -iq "dma.*enable\|dma.*init"; then
-        print_result WARN "DMA appears to be enabled (expected disabled for Tegra410)"
-        echo "$dma_msgs"
     else
         print_result INFO "No DMA-related messages (expected for Tegra410)"
     fi
@@ -352,7 +408,7 @@ test_driver_features() {
     # Check i2c-dev module (needed for userspace access)
     if lsmod | grep -q i2c_dev; then
         print_result PASS "i2c-dev module loaded"
-    elif [ -e /sys/module/i2c_dev ]; then
+    elif [ -e "${TEGRA410_I2C_SYSFS_ROOT}/module/i2c_dev" ]; then
         print_result PASS "i2c-dev built-in to kernel"
     else
         print_result WARN "i2c-dev not available (may need: modprobe i2c-dev)"
@@ -361,7 +417,7 @@ test_driver_features() {
     # Check tegra i2c driver
     if lsmod | grep -q i2c_tegra; then
         print_result PASS "i2c_tegra module loaded"
-    elif [ -e /sys/module/i2c_tegra ]; then
+    elif [ -e "${TEGRA410_I2C_SYSFS_ROOT}/module/i2c_tegra" ]; then
         print_result PASS "i2c_tegra built-in to kernel"
     else
         print_result FAIL "i2c_tegra driver not found"
@@ -382,7 +438,15 @@ Options:
 Test Levels:
     1 - Bus detection only
     2 - Bus detection + device scanning
-    3 - Bus detection + scanning + read operations (default)
+    3 - Bus detection + scanning + allowlisted read operations (default)
+
+Environment:
+    TEGRA410_I2C_READ_TARGETS
+        Comma-separated bus:0xaddr:0xregister entries. Level 3 reads only
+        these explicitly authorized targets and is inconclusive without them.
+    TEGRA410_I2C_BUSES
+        Optional comma-separated bus numbers to limit active scanning to
+        explicitly authorized buses. Invalid, duplicate, or undetected buses fail.
 
 Examples:
     $0                  # Run all tests (level 3)
@@ -391,7 +455,7 @@ Examples:
     $0 -v               # Verbose output
 
 EOF
-    exit 0
+    return 0
 }
 
 # Parse command line arguments
@@ -399,22 +463,34 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         -h|--help)
             usage
+            exit 0
             ;;
         -v|--verbose)
             VERBOSE=1
             shift
             ;;
         -l|--level)
+            if [ "$#" -lt 2 ] || [[ ! "$2" =~ ^[1-3]$ ]]; then
+                echo "Invalid --level; expected 1, 2, or 3"
+                usage
+                exit 1
+            fi
             TEST_LEVEL="$2"
             shift 2
             ;;
         -b|--bus)
+            if [ "$#" -lt 2 ] || [[ ! "$2" =~ ^[0-9]{1,6}$ ]]; then
+                echo "Invalid --bus; expected a numeric I2C bus"
+                usage
+                exit 1
+            fi
             SPECIFIC_BUS="$2"
             shift 2
             ;;
         *)
             echo "Unknown option: $1"
             usage
+            exit 1
             ;;
     esac
 done
@@ -437,20 +513,12 @@ main() {
     
     check_tools
     
-    # Level 1: Detection - capture output and parse for bus numbers only
-    local temp_file
-    temp_file=$(mktemp)
-    test_level1_detection > "$temp_file"
-    
-    # Extract only the numeric bus IDs from the output
-    local buses=()
-    while IFS= read -r bus; do
-        buses+=("$bus")
-    done < <(tail -1 "$temp_file" | tr ' ' '\n' | grep -E '^[0-9]+$')
-    rm -f "$temp_file"
-    
+    if ! test_level1_detection; then
+        print_summary
+    fi
+    local buses=("${DETECTED_BUSES[@]}")
     if [ ${#buses[@]} -eq 0 ]; then
-        print_color "$RED" "\nNo Tegra410 I2C buses found. Cannot continue testing."
+        print_result FAIL "No validated Tegra410 I2C buses are available"
         print_summary
     fi
     
@@ -472,6 +540,45 @@ main() {
         fi
     fi
     
+    if [ -n "${TEGRA410_I2C_BUSES:-}" ]; then
+        local allowed_csv="${TEGRA410_I2C_BUSES}"
+        if [[ "$allowed_csv" =~ [[:space:]] || "$allowed_csv" == ,* || "$allowed_csv" == *, || "$allowed_csv" == *,,* ]]; then
+            print_result FAIL "TEGRA410_I2C_BUSES must be a comma-separated list of bus numbers"
+            print_summary
+        fi
+        local allowed_entries=()
+        IFS=',' read -r -a allowed_entries <<< "$allowed_csv"
+        local allowed_bus bus found
+        local -A allowed_seen=()
+        local allowed_buses=()
+        for allowed_bus in "${allowed_entries[@]}"; do
+            if [[ ! "$allowed_bus" =~ ^[0-9]{1,6}$ ]] || [ -n "${allowed_seen[$allowed_bus]:-}" ]; then
+                print_result FAIL "Invalid or duplicate allowed bus: $allowed_bus"
+                print_summary
+            fi
+            allowed_seen[$allowed_bus]=1
+            found=0
+            for bus in "${buses[@]}"; do
+                if [ "$allowed_bus" = "$bus" ]; then
+                    found=1
+                    break
+                fi
+            done
+            if [ "$found" -ne 1 ]; then
+                print_result FAIL "Allowed bus $allowed_bus is not a detected Tegra410 bus"
+                print_summary
+            fi
+            allowed_buses+=("$allowed_bus")
+        done
+        buses=("${allowed_buses[@]}")
+    fi
+
+    if [ "$TEST_LEVEL" -ge 3 ]; then
+        if ! parse_read_targets "${buses[@]}"; then
+            print_summary
+        fi
+    fi
+
     # Level 2: Scanning
     if [ "$TEST_LEVEL" -ge 2 ]; then
         test_level2_scanning "${buses[@]}"
@@ -507,6 +614,9 @@ print_summary() {
     if [ $TESTS_FAILED -gt 0 ]; then
         print_color "$RED" "Result: FAIL"
         exit 1
+    elif [ $READ_INCONCLUSIVE -gt 0 ]; then
+        print_color "$YELLOW" "Result: SKIP (inconclusive read coverage)"
+        exit 4
     elif [ $TESTS_PASSED -gt 0 ]; then
         if [ $TESTS_WARNING -gt 0 ]; then
             print_color "$GREEN" "Result: PASS (with warnings)"
@@ -520,5 +630,7 @@ print_summary() {
     fi
 }
 
-# Run main function
-main
+# Run main only for direct execution; fake-tools tests source the functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

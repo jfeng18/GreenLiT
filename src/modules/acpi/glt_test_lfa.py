@@ -23,6 +23,8 @@ properly initialized and the sysfs interface is available.
 import os
 import platform
 import re
+import stat
+from pathlib import Path
 from common import glt_core as GLTCore
 from common import glt_utils
 from common import nv_device
@@ -45,6 +47,8 @@ LFA_EXPECTED_ATTRS = {
     "cancel",
     "pending_version",
 }
+LFA_BOOLEAN_ATTRS = ("activation_capable", "activation_pending")
+LFA_VERSION_PATTERN = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 
 
 def get_lfa_components(logger):
@@ -57,9 +61,6 @@ def get_lfa_components(logger):
     Returns:
         list: List of LFA component directory paths
     """
-    if not os.path.exists(LFA_SYSFS_PATH):
-        return []
-
     components = []
     uuid_pattern = re.compile(
         r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
@@ -104,6 +105,40 @@ def check_lfa_component_attributes(component_path, logger):
     return not missing_attrs, found_attrs, missing_attrs
 
 
+def read_lfa_boolean(path):
+    value = Path(path).read_text(encoding="utf-8").strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{Path(path).name} must be 0 or 1, got {value!r}")
+    return int(value)
+
+
+def read_lfa_component_state(component_path):
+    """Read and validate the component's state without writing any controls."""
+    component_path = Path(component_path)
+    state = {
+        name: read_lfa_boolean(component_path / name) for name in LFA_BOOLEAN_ATTRS
+    }
+
+    raw_version = (component_path / "pending_version").read_text(encoding="utf-8")
+    if not raw_version:
+        state["pending_version"] = ""
+        return state
+
+    pending_version = raw_version[:-1] if raw_version.endswith("\n") else raw_version
+    if not LFA_VERSION_PATTERN.fullmatch(pending_version):
+        raise ValueError(f"pending_version is not major.minor: {raw_version!r}")
+    if pending_version == "0.0":
+        raise ValueError("pending_version 0.0 must be represented by zero bytes")
+    state["pending_version"] = pending_version
+    if not state["activation_pending"]:
+        state["activation_pending"] = read_lfa_boolean(
+            component_path / "activation_pending"
+        )
+        if not state["activation_pending"]:
+            raise ValueError("pending_version is present while activation_pending remains 0")
+    return state
+
+
 @GLTCore.GLTTestAttr()
 @GLTCore.GLTPlan("standard")
 @GLTCore.GLTPlan("stress")
@@ -142,12 +177,19 @@ def test_lfa_availability(_, logger):
             "cannot verify CONFIG_ARM_LFA"
         )
 
-    # Check if LFA sysfs directory exists
-    if not os.path.exists(LFA_SYSFS_PATH):
+    try:
+        root_stat = os.stat(LFA_SYSFS_PATH)
+    except FileNotFoundError:
         GLTCore.GLTTestResult.skip(
             f"LFA sysfs interface not available ({LFA_SYSFS_PATH} does not exist). "
             "LFA may not be supported on this platform."
         )
+    except OSError as error:
+        GLTCore.GLTTestResult.fail(
+            f"Cannot access LFA sysfs interface {LFA_SYSFS_PATH}: {error}"
+        )
+    if not stat.S_ISDIR(root_stat.st_mode):
+        GLTCore.GLTTestResult.fail(f"LFA sysfs path is not a directory: {LFA_SYSFS_PATH}")
 
     # Check dmesg for LFA detection message
     logger.info("Checking kernel log for LFA driver messages...")
@@ -183,16 +225,24 @@ def test_lfa_availability(_, logger):
         logger.info("Component %s has attributes: %s", component_name, found_attrs)
 
         if not attrs_ok:
-            failed_components.append((component_name, missing_attrs))
+            failed_components.append((component_name, f"missing: {missing_attrs}"))
             logger.warning("Component %s is missing attributes: %s",
                            component_name, missing_attrs)
+            continue
+        try:
+            state = read_lfa_component_state(component)
+        except (OSError, ValueError) as error:
+            failed_components.append((component_name, str(error)))
+            logger.warning("Component %s has invalid state: %s", component_name, error)
+            continue
+        logger.info("Component %s state: %s", component_name, state)
 
     if failed_components:
         details = "; ".join(
-            f"{name} missing: {attrs}" for name, attrs in failed_components
+            f"{name}: {detail}" for name, detail in failed_components
         )
         GLTCore.GLTTestResult.fail(
-            f"LFA components with missing required attributes: {details}"
+            f"LFA component validation failed: {details}"
         )
 
     # Log summary

@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "modules": [
+    {
+      "id": "2.1.1.olympus-cpu-identification",
+      "module": "Olympus CPU 架构识别",
+      "priority": "P0",
+      "coverage": "partial",
+      "tests": [
+        "cpu:test_vera_lscpu_model_name",
+        "arm64:test_vera_bbml2_capability",
+        "arm64:test_vera_bbml2_late_cpu_online",
+        "mm:test_vera_mthp_contpte_consumer"
+      ]
+    },
+    {
+      "id": "2.1.1.olympus-errata",
+      "module": "Olympus errata 规避",
+      "priority": "P0",
+      "coverage": "partial",
+      "tests": [
+        "arm64:test_arm64_erratum_4118414",
+        "arm64:test_nvidia_olympus_1027_erratum",
+        "arm64:test_vera_spectre_mitigation"
+      ]
+    },
+    {
+      "id": "2.1.1.nmi-watchdog",
+      "module": "NMI watchdog 缺失适配",
+      "priority": "P0/P1",
+      "coverage": "partial",
+      "tests": [
+        "arm64:test_vera_nmi_hardlockup",
+        "arm64:test_vera_nmi_perf_sampling"
+      ]
+    },
+    {
+      "id": "2.1.2.iommu-core",
+      "module": "IOMMU 核心修复",
+      "priority": "P0",
+      "coverage": "partial",
+      "tests": [
+        "iommu:test_sva_invalidate_range_size",
+        "iommu:test_nested_ste_hitless_update"
+      ]
+    },
+    {
+      "id": "2.1.2.ats-cxl-cache",
+      "module": "ATS/CXL.cache 基础",
+      "priority": "P1/P2",
+      "coverage": "partial",
+      "tests": ["pci:test_cxl_cache_ats_always_on"]
+    },
+    {
+      "id": "2.1.3.tegra410-gpio",
+      "module": "Tegra410 GPIO",
+      "priority": "P1",
+      "coverage": "partial",
+      "tests": [
+        "gpio:test_tegra410_gpio_device",
+        "gpio:test_tegra410_gpio_name_collision",
+        "gpio:test_tegra410_gpio_numa_prefix"
+      ]
+    },
+    {
+      "id": "2.1.3.tegra-i2c",
+      "module": "Tegra264/410 I2C",
+      "priority": "P1",
+      "coverage": "partial",
+      "tests": [
+        "i2c:test_tegra_i2c_acpi_runtime_pm_irq_safe",
+        "i2c:test_tegra_i2c_dma_pio_fallback",
+        "i2c:test_tegra410_i2c_device",
+        "external:i2c_test_tegra410_i2c_sh"
+      ]
+    },
+    {
+      "id": "2.1.3.soc-info-fuse",
+      "module": "SoC 信息/fuse",
+      "priority": "P1",
+      "coverage": "partial",
+      "tests": [
+        "acpi:test_tegra_smccc_chip_id",
+        "acpi:test_no_legacy_tegra_sku_log_on_acpi"
+      ]
+    },
+    {
+      "id": "2.1.4.cppc-v4",
+      "module": "CPPC v4 支持",
+      "priority": "P0",
+      "coverage": "partial",
+      "tests": ["cpu:test_cppc_boost_frequency_qos"]
+    },
+    {
+      "id": "2.1.4.cppc-online-cpu",
+      "module": "CPPC online CPU 修复",
+      "priority": "P1",
+      "coverage": "complete",
+      "tests": ["cpu:test_cppc_online_cpu_coverage"]
+    },
+    {
+      "id": "2.1.4.cppc-control-api",
+      "module": "CPPC 调控 API",
+      "priority": "P0/P1",
+      "coverage": "complete",
+      "tests": [
+        "cpu:test_cppc_boost_frequency_qos",
+        "cpu:test_vera_cppc_sysfs_helpers",
+        "cpu:test_cppc_perf_controls",
+        "cpu:test_cpu_frequency_under_stress",
+        "cpu:test_cpu_scaling_frequency",
+        "cpu:test_vera_cppc_cpc_read_error_propagation"
+      ]
+    },
+    {
+      "id": "2.1.5.brbe",
+      "module": "BRBE 分支记录",
+      "priority": "P1",
+      "coverage": "complete",
+      "tests": [
+        "arm64:test_brbe_branch_stack",
+        "arm64:test_brbe_nvhe_host_isolation"
+      ]
+    },
+    {
+      "id": "2.1.5.olympus-spe-perf",
+      "module": "Olympus SPE/perf 事件",
+      "priority": "P0",
+      "coverage": "complete",
+      "tests": [
+        "arm64:test_arm_spe_pmu",
+        "arm64:test_perf_arm_spe_olympus_data_source",
+        "arm64:test_pmccntr_smt_handling",
+        "arm64:test_olympus_pmccntr_wfi_handling"
+      ]
+    },
+    {
+      "id": "2.1.5.tegra410-pmu",
+      "module": "Tegra410 PMU 驱动套件",
+      "priority": "P0",
+      "coverage": "partial",
+      "tests": [
+        "arm64:test_nvidia_perf_events",
+        "arm64:test_tegra410_l1_prefetcher_metric_groups",
+        "arm64:test_tegra410_txreq_limit_event",
+        "external:pmu_test_tegra410_pmu_sh"
+      ]
+    },
+    {
+      "id": "2.1.5.nvsmt-pmu",
+      "module": "NVSMT PMU 适配",
+      "priority": "P0",
+      "coverage": "complete",
+      "tests": ["arm64:test_pmccntr_smt_handling"]
+    },
+    {
+      "id": "2.1.6.copy-mc",
+      "module": "内核态安全拷贝（copy_mc）",
+      "priority": "P0",
+      "coverage": "partial",
+      "tests": ["arm64:test_copy_mc_memcpy_kunit"]
+    },
+    {
+      "id": "2.1.6.arm-lfa",
+      "module": "Arm Live Firmware Activation (LFA) 固件热升级",
+      "priority": "P0",
+      "coverage": "partial",
+      "tests": ["acpi:test_lfa_availability"]
+    }
+  ]
+}
