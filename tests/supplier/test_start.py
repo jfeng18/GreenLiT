@@ -24,12 +24,19 @@ class QuickStartTest(unittest.TestCase):
                 mock.patch.object(start.run_vera_tests, "run_phase", return_value=(0, {"execution_status": "PASS"})) as run:
             code, _ = start.main([
                 "nmi-perf", "--execute", "--allow-disruptive", "--output", "/tmp/example",
+                "--glt", "/opt/vera/bin/glt-test-suite",
+                "--glt-python", "/opt/vera/bin/python3", "--ext-dir", "/opt/vera/external",
             ])
         self.assertEqual(code, 0)
         self.assertTrue(run.call_args.kwargs["allow_disruptive"])
         self.assertTrue(run.call_args.kwargs["execute"])
         self.assertEqual(run.call_args.kwargs["output"], "/tmp/example")
-        self.assertIs(run.call_args.kwargs["preflight_collector"], collector)
+        self.assertEqual(run.call_args.kwargs["glt"], "/opt/vera/bin/glt-test-suite")
+        refreshed = run.call_args.kwargs["preflight_collector"]
+        self.assertIs(refreshed.func, collector)
+        self.assertEqual(refreshed.keywords["glt"], "/opt/vera/bin/glt-test-suite")
+        self.assertEqual(refreshed.keywords["glt_python"], "/opt/vera/bin/python3")
+        self.assertEqual(refreshed.keywords["ext_dir"], "/opt/vera/external")
 
     def test_disruptive_execute_requires_explicit_authorization(self):
         with mock.patch.object(start.preflight, "collect_preflight") as collector, \

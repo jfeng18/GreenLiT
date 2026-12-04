@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 try:
@@ -438,7 +439,11 @@ def run_phase(phase, execute=False, allow_disruptive=False, output=None,
             "nmi-hardlockup": "nmi_hardlockup_ready",
         }[phase]
         if preflight_report.get(ready_field) is not True:
-            raise ValueError(f"Preflight does not allow {phase}: {preflight_report.get('blockers', [])}")
+            phase_blockers = preflight_report.get("phase_blockers", {})
+            if not isinstance(phase_blockers, dict):
+                phase_blockers = {}
+            blockers = phase_blockers.get(phase, preflight_report.get("blockers", []))
+            raise ValueError(f"Preflight does not allow {phase}: {blockers}")
         env = dict(os.environ if env is None else env)
         include_i2c = preflight_report.get("i2c_ready") is True
         if validate_host:
@@ -557,6 +562,7 @@ def main(argv=None):
     parser.add_argument("--allow-disruptive", action="store_true")
     parser.add_argument("--output")
     parser.add_argument("--glt", default="glt-test-suite")
+    parser.add_argument("--glt-python")
     parser.add_argument("--ext-dir", default="/usr/share/greenlit/executing_dir")
     parser.add_argument("--session-root", default="/var/cache/greenlit")
     parser.add_argument("--lock", default="/var/lock/vera-supplier-tests.lock")
@@ -570,19 +576,23 @@ def main(argv=None):
             preflight_report = json.loads(Path(args.preflight).read_text(encoding="utf-8"))
             if not isinstance(preflight_report, dict):
                 raise ValueError("Preflight JSON must be an object")
-        supplier_preflight = None
+        preflight_collector = None
         if args.execute:
             try:
                 from . import preflight as supplier_preflight
             except ImportError:
                 import preflight as supplier_preflight
+            preflight_collector = partial(
+                supplier_preflight.collect_preflight,
+                glt=args.glt, glt_python=args.glt_python, ext_dir=args.ext_dir,
+            )
         returncode, report = run_phase(
             args.phase, execute=args.execute,
             allow_disruptive=args.allow_disruptive,
             output=args.output, glt=args.glt, ext_dir=args.ext_dir,
             session_root=args.session_root, timeout=args.timeout,
             preflight_report=preflight_report, lock_path=args.lock,
-            preflight_collector=(supplier_preflight.collect_preflight if supplier_preflight else None),
+            preflight_collector=preflight_collector,
         )
     except (OSError, ValueError, RuntimeError, ImportError, json.JSONDecodeError) as err:
         print(f"Runner error: {err}", file=sys.stderr)

@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 try:
@@ -13,7 +14,7 @@ except ImportError:
     import run_vera_tests
 
 PHASES = run_vera_tests.PHASES
-DEFAULT_GLT = "/tmp/vera-glt-venv/bin/glt-test-suite"
+DEFAULT_GLT = preflight.DEFAULT_GLT
 
 
 def main(argv=None):
@@ -23,7 +24,8 @@ def main(argv=None):
     parser.add_argument("--allow-disruptive", action="store_true")
     parser.add_argument("--output")
     parser.add_argument("--glt", default=DEFAULT_GLT)
-    parser.add_argument("--ext-dir", default="external_tests")
+    parser.add_argument("--glt-python", help="Python from the GLT venv; defaults beside --glt")
+    parser.add_argument("--ext-dir", default=preflight.DEFAULT_EXT_DIR)
     parser.add_argument("--lock", default="/var/lock/vera-supplier-tests.lock")
     parser.add_argument("--timeout", type=int, default=3600)
     args = parser.parse_args(argv)
@@ -31,7 +33,11 @@ def main(argv=None):
     try:
         if args.execute and args.phase != "standard" and not args.allow_disruptive:
             raise ValueError(f"{args.phase} requires --allow-disruptive")
-        preflight_report = preflight.collect_preflight()
+        collector = partial(
+            preflight.collect_preflight, glt=args.glt,
+            glt_python=args.glt_python, ext_dir=args.ext_dir,
+        )
+        preflight_report = collector()
         if not args.execute:
             code, report = run_vera_tests.run_phase(
                 args.phase, execute=False, glt=args.glt, ext_dir=args.ext_dir,
@@ -47,7 +53,7 @@ def main(argv=None):
                 output=output, glt=args.glt, ext_dir=args.ext_dir,
                 lock_path=args.lock, timeout=args.timeout,
                 preflight_report=preflight_report,
-                preflight_collector=preflight.collect_preflight,
+                preflight_collector=collector,
             )
             report["output"] = str(output)
     except (OSError, ValueError, RuntimeError, ImportError, json.JSONDecodeError) as err:

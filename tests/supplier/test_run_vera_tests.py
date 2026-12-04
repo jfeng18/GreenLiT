@@ -1,5 +1,6 @@
 """Offline tests for the supplier phased runner."""
 
+import io
 import json
 import os
 import subprocess
@@ -75,6 +76,24 @@ class SupplierRunnerTest(unittest.TestCase):
                         preflight_report={"standard_ready": False, "blockers": ["missing headers"]},
                         lock_path=root / "lock", validate_host=False,
                     )
+
+    def test_phase_gate_reports_phase_specific_blockers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report = {
+                "late_cpu_ready": False,
+                "blockers": ["standard-only issue"],
+                "phase_blockers": {"late-cpu": ["late-cpu compiler missing"]},
+            }
+            with mock.patch.object(runner.os, "geteuid", return_value=0):
+                with self.assertRaises(ValueError) as caught:
+                    runner.run_phase(
+                        "late-cpu", execute=True, allow_disruptive=True,
+                        output=root / "output", preflight_report=report,
+                        lock_path=root / "lock", validate_host=False,
+                    )
+            self.assertIn("late-cpu compiler missing", str(caught.exception))
+            self.assertNotIn("standard-only issue", str(caught.exception))
 
     def test_i2c_target_parser_validates_and_rejects_bypasses(self):
         targets = runner.parse_i2c_targets("1:0x50:0x00,1:0x51:0xff", [1, 2])
@@ -535,6 +554,23 @@ class SupplierRunnerTest(unittest.TestCase):
             self.assertTrue(command["recovery_required"])
             self.assertIn("sysfs failed", command["recovery_error"])
             self.assertTrue((root / "output/run-report.json").is_file())
+
+    def test_main_binds_selected_environment_into_lock_time_preflight(self):
+        with mock.patch.object(
+                runner, "run_phase", return_value=(0, {"execution_status": "PASS"})
+        ) as phase, mock.patch("sys.stdout", new_callable=io.StringIO):
+            code = runner.main([
+                "nmi-perf", "--execute", "--allow-disruptive",
+                "--glt", "/opt/vera/bin/glt-test-suite",
+                "--glt-python", "/opt/vera/bin/python3",
+                "--ext-dir", "/opt/vera/external",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(phase.call_args.kwargs["glt"], "/opt/vera/bin/glt-test-suite")
+        collector = phase.call_args.kwargs["preflight_collector"]
+        self.assertEqual(collector.keywords["glt"], "/opt/vera/bin/glt-test-suite")
+        self.assertEqual(collector.keywords["glt_python"], "/opt/vera/bin/python3")
+        self.assertEqual(collector.keywords["ext_dir"], "/opt/vera/external")
 
     def test_direct_script_dry_run_entrypoint(self):
         root = Path(__file__).resolve().parents[2]
