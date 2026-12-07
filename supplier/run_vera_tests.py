@@ -69,6 +69,18 @@ UNTRACKED_DISRUPTIVE = (
 PHASES = ("standard", "late-cpu", "nmi-perf", "nmi-hardlockup")
 I2C_EXTERNAL_TEST = "external:i2c_test_tegra410_i2c_sh"
 PREFLIGHT_MAX_AGE_NS = 15 * 60 * 1_000_000_000
+AUTO_REQUIRED_TESTS = {
+    "arm64:test_nvidia_perf_events": ("hwtracing:test_perf_coresight",),
+}
+
+
+def progress_test_ids(test_ids):
+    expected = list(test_ids)
+    for test_id in test_ids:
+        for required in AUTO_REQUIRED_TESTS.get(test_id, ()):
+            if required not in expected:
+                expected.append(required)
+    return expected
 
 
 def test_args(test_ids):
@@ -79,20 +91,25 @@ def build_commands(phase, glt="glt-test-suite", ext_dir="/usr/share/greenlit/exe
     if phase == "standard":
         return [
             {"command": [glt, "--standard", *test_args(NATIVE_STANDARD)],
-             "tests": list(NATIVE_STANDARD)},
+             "tests": list(NATIVE_STANDARD),
+             "progress_tests": progress_test_ids(NATIVE_STANDARD)},
             {"command": [glt, "--ext_executable", "--ext-dir", ext_dir,
                          *test_args(EXTERNAL_STANDARD)],
-             "tests": list(EXTERNAL_STANDARD)},
+             "tests": list(EXTERNAL_STANDARD),
+             "progress_tests": progress_test_ids(EXTERNAL_STANDARD)},
         ]
     if phase == "late-cpu":
         return [{"command": [glt, "--disruptive", *test_args([LATE_CPU_TEST])],
-                 "tests": [LATE_CPU_TEST]}]
+                 "tests": [LATE_CPU_TEST],
+                 "progress_tests": progress_test_ids([LATE_CPU_TEST])}]
     if phase == "nmi-perf":
         return [{"command": [glt, "--disruptive", *test_args([NMI_PERF_TEST])],
-                 "tests": [NMI_PERF_TEST]}]
+                 "tests": [NMI_PERF_TEST],
+                 "progress_tests": progress_test_ids([NMI_PERF_TEST])}]
     if phase == "nmi-hardlockup":
         return [{"command": [glt, "--disruptive", *test_args([NMI_HARDLOCKUP_TEST])],
-                 "tests": [NMI_HARDLOCKUP_TEST]}]
+                 "tests": [NMI_HARDLOCKUP_TEST],
+                 "progress_tests": progress_test_ids([NMI_HARDLOCKUP_TEST])}]
     raise ValueError(f"Unknown phase: {phase}")
 
 
@@ -278,7 +295,8 @@ def evaluate_phase(phase, command_results, include_i2c=True):
     coverage_evaluations = []
     for result in valid_results:
         execution, reports, failed_tests = evaluate_tests(
-            result["tests"], result["progress"], result["runner_exit"]
+            result.get("progress_tests", result["tests"]),
+            result["progress"], result["runner_exit"]
         )
         result["execution"] = execution
         result["test_results"] = reports
@@ -530,6 +548,7 @@ def run_phase(phase, execute=False, allow_disruptive=False, output=None,
                 "command": [glt, "--ext_executable", "--ext-dir", ext_dir,
                             *test_args([EXTERNAL_STANDARD[0]])],
                 "tests": [EXTERNAL_STANDARD[0]],
+                "progress_tests": progress_test_ids([EXTERNAL_STANDARD[0]]),
             }
         output = Path(output)
         output.mkdir(parents=True, exist_ok=False)
@@ -548,6 +567,7 @@ def run_phase(phase, execute=False, allow_disruptive=False, output=None,
                 result = {
                     "command": spec["command"],
                     "tests": spec["tests"],
+                    "progress_tests": spec["progress_tests"],
                     "runner_exit": completed.returncode,
                     "progress_path": None,
                     "progress": None,
@@ -565,7 +585,7 @@ def run_phase(phase, execute=False, allow_disruptive=False, output=None,
                 )
                 try:
                     progress_path, progress = changed_progress(
-                        before, session_root, started_ns, spec["tests"]
+                        before, session_root, started_ns, spec["progress_tests"]
                     )
                 except (RuntimeError, OSError, ValueError, json.JSONDecodeError) as err:
                     result["error"] = str(err)
@@ -577,7 +597,7 @@ def run_phase(phase, execute=False, allow_disruptive=False, output=None,
                 result["progress_path"] = str(progress_copy)
                 result["progress"] = progress
                 result["execution"] = evaluate_tests(
-                    spec["tests"], progress, completed.returncode
+                    spec["progress_tests"], progress, completed.returncode
                 )[0]
                 if result["execution"] == "FAIL":
                     mark_recovery(result, host_root)

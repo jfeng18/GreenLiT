@@ -48,6 +48,42 @@ class SupplierRunnerTest(unittest.TestCase):
         self.assertEqual(external["command"][1], "--ext_executable")
         self.assertEqual(external["tests"], list(runner.EXTERNAL_STANDARD))
 
+    def test_standard_commands_include_declared_progress_dependencies(self):
+        native, external = runner.build_commands("standard")
+        self.assertIn("hwtracing:test_perf_coresight", native["progress_tests"])
+        self.assertNotIn("hwtracing:test_perf_coresight", native["tests"])
+        self.assertEqual(native["progress_tests"], runner.progress_test_ids(native["tests"]))
+        self.assertEqual(external["progress_tests"], external["tests"])
+
+    def test_progress_dependency_validation_and_strict_results(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "session/test_progress.json"
+            path.parent.mkdir(parents=True)
+            expected = runner.progress_test_ids([runner.NATIVE_STANDARD[0], "arm64:test_nvidia_perf_events"])
+            self.assertEqual(expected[-1], "hwtracing:test_perf_coresight")
+            progress = progress_for(expected)
+            path.write_text(json.dumps(progress), encoding="utf-8")
+            found, loaded = runner.changed_progress({}, root, 0, expected)
+            self.assertEqual(found, path)
+            self.assertEqual(loaded, progress)
+            extra = progress_for(expected + ["cpu:test_unapproved_extra"])
+            path.write_text(json.dumps(extra), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                runner.changed_progress({}, root, 0, expected)
+            skipped = progress_for(expected)
+            for entry in skipped:
+                info = entry.get("test_perf_coresight")
+                if info:
+                    info["Result"] = "SKIPPED"
+                    info["Completed"] = False
+            execution, reports, _ = runner.evaluate_tests(expected, skipped, 0)
+            self.assertEqual(execution, "INCONCLUSIVE")
+            self.assertIn(
+                "hwtracing:test_perf_coresight",
+                [item["id"] for item in reports],
+            )
+
     def test_dry_run_does_not_execute_or_write(self):
         code, report = runner.run_phase("nmi-perf")
         self.assertEqual(code, 0)
@@ -249,7 +285,7 @@ class SupplierRunnerTest(unittest.TestCase):
                 session = root / "session" / f"session-{len(calls)}" / "glt-test-suite"
                 session.mkdir(parents=True)
                 if len(calls) == 1:
-                    progress = progress_for(runner.NATIVE_STANDARD)
+                    progress = progress_for(runner.progress_test_ids(runner.NATIVE_STANDARD))
                 else:
                     progress = progress_for([runner.EXTERNAL_STANDARD[0]])
                 (session / "test_progress.json").write_text(
@@ -766,7 +802,7 @@ class SupplierRunnerTest(unittest.TestCase):
                 calls.append(command)
                 if len(calls) == 2:
                     return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-                progress = progress_for(runner.NATIVE_STANDARD)
+                progress = progress_for(runner.progress_test_ids(runner.NATIVE_STANDARD))
                 session = root / "session/session-1/glt-test-suite"
                 session.mkdir(parents=True)
                 (session / "test_progress.json").write_text(
@@ -793,7 +829,7 @@ class SupplierRunnerTest(unittest.TestCase):
 
             def fake_run(command, **_kwargs):
                 calls.append(command)
-                progress = progress_for(runner.NATIVE_STANDARD)
+                progress = progress_for(runner.progress_test_ids(runner.NATIVE_STANDARD))
                 first = runner.NATIVE_STANDARD[0].split(":", 1)[1]
                 progress[1][first]["Result"] = "FAILED"
                 session = root / "session/session-1/glt-test-suite"
