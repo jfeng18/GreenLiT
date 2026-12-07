@@ -394,6 +394,51 @@ class TestI2cAcpiRuntimePm(GLTTestBase):
         """Return a non-matching topology tuple for runtime-test mocks."""
         return ("no_match", "no topology", None)
 
+    def test_ipmi_readiness_retries_until_device_available(self):
+        """SSIF initialization can complete after several bounded readiness probes."""
+        mock = GLTTestBase.unittest.mock
+        with mock.patch.object(
+                i2c_tests, "_run_ipmitool_mc_info",
+                side_effect=[(False, "starting"), (False, "starting"), (True, "")],
+        ) as query, mock.patch.object(
+            i2c_tests.time, "monotonic", side_effect=[0, 1, 2, 3, 4, 5, 6]
+        ), mock.patch.object(i2c_tests.time, "sleep") as sleep:
+            ready, reason = i2c_tests._wait_for_ipmi_readiness(self.mock_logger)
+        self.assertTrue(ready)
+        self.assertEqual(reason, "")
+        self.assertEqual(query.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_ipmi_readiness_timeout_is_bounded(self):
+        """Persistent BMC failures return an explicit readiness error."""
+        mock = GLTTestBase.unittest.mock
+        with mock.patch.object(
+                i2c_tests, "_run_ipmitool_mc_info", return_value=(False, "not ready")
+        ), mock.patch.object(
+            i2c_tests.time, "monotonic", side_effect=[0, 1, 91]
+        ), mock.patch.object(i2c_tests.time, "sleep") as sleep:
+            ready, reason = i2c_tests._wait_for_ipmi_readiness(
+                self.mock_logger, timeout_seconds=90
+            )
+        self.assertFalse(ready)
+        self.assertIn("within 90s", reason)
+        sleep.assert_not_called()
+
+    def test_ipmi_readiness_rejects_success_after_deadline(self):
+        """The final query is bounded by the remaining budget and cannot finish late."""
+        mock = GLTTestBase.unittest.mock
+        with mock.patch.object(
+                i2c_tests, "_run_ipmitool_mc_info", return_value=(True, "")
+        ) as query, mock.patch.object(
+            i2c_tests.time, "monotonic", side_effect=[0, 89, 91]
+        ), mock.patch.object(i2c_tests.time, "sleep"):
+            ready, reason = i2c_tests._wait_for_ipmi_readiness(
+                self.mock_logger, timeout_seconds=90
+            )
+        self.assertFalse(ready)
+        self.assertIn("after the deadline", reason)
+        self.assertEqual(query.call_args.kwargs["timeout_seconds"], 1)
+
     def test_tegra_i2c_devices_with_nvda_prefix_includes_grace_and_vera(self):
         """Existing Tegra I2C sysfs helper can discover Grace and Vera HIDs."""
         with TemporaryDirectory() as temp_dir:
@@ -551,8 +596,10 @@ class TestI2cAcpiRuntimePm(GLTTestBase):
         run_stderr="",
         run_stdout="Device Available          : yes\n",
         run_side_effect=None,
+        readiness=(True, ""),
         runtime_status="suspended",
         topology=None,
+        events=None,
     ):
         """Run the Tegra I2C ACPI runtime-PM test with patched dependencies."""
         mock = GLTTestBase.unittest.mock
@@ -587,12 +634,16 @@ class TestI2cAcpiRuntimePm(GLTTestBase):
                  "src.modules.i2c.glt_test_i2c._ipmi_over_tegra_i2c_acpi_topology",
                  return_value=topology,
              ), \
+             mock.patch(
+                 "src.modules.i2c.glt_test_i2c._wait_for_ipmi_readiness",
+                 return_value=readiness,
+             ), \
              mock.patch("src.modules.i2c.glt_test_i2c.glt_utils") as mock_glt_utils, \
              mock.patch("src.modules.i2c.glt_test_i2c.subprocess.run") as mock_run, \
              mock.patch(
                  "src.modules.i2c.glt_test_i2c.check_kernel_config.parse_kconfig",
                  return_value=config,
-             ):
+             ) as mock_parse:
             mock_path.return_value.is_dir.return_value = acpi
             mock_glt_utils.is_cli_available.return_value = ipmitool_available
             mock_glt_utils.get_kernel_log.side_effect = get_kernel_log
@@ -610,6 +661,12 @@ class TestI2cAcpiRuntimePm(GLTTestBase):
                 mock_run.side_effect = run_side_effect
             else:
                 mock_run.return_value = run_result
+            if events is not None:
+                mock_parse.side_effect = lambda *_args, **_kwargs: events.append("config")
+                mock_glt_utils.capture_kernel_log_checkpoint.side_effect = (
+                    lambda: events.append("checkpoint")
+                )
+                mock_run.side_effect = lambda *_args, **_kwargs: events.append("trigger")
 
             i2c_tests.test_tegra_i2c_acpi_runtime_pm_irq_safe(
                 None, self.mock_logger
@@ -701,6 +758,17 @@ class TestI2cAcpiRuntimePm(GLTTestBase):
         """Unsupported IPMI topology is skipped, not failed."""
         with self.assertRaises(GLTCore.GLTTestSkip):
             self._run_runtime_test(topology=self._non_matching_topology())
+
+    def test_runtime_test_fails_before_checkpoint_when_bmc_never_ready(self):
+        """A BMC readiness timeout prevents entry into the measured trigger window."""
+        events = []
+        with self.assertRaises(GLTCore.GLTTestFail) as context:
+            self._run_runtime_test(
+                readiness=(False, "BMC still initializing"), events=events
+            )
+        self.assertIn("before runtime-PM validation", str(context.exception))
+        self.assertIn("BMC still initializing", str(context.exception))
+        self.assertEqual(events, [])
 
     def test_runtime_test_fails_when_checkpoint_capture_fails(self):
         """Checkpoint capture must succeed before exercising IPMI."""

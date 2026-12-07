@@ -34,6 +34,8 @@ from scripts import check_kernel_config
 
 _I2C_ACPI_RUNTIME_PM_BUG_HEADER = "BUG: sleeping function called from invalid context"
 _I2C_ACPI_RUNTIME_PM_COMMAND_TIMEOUT = 10
+_I2C_ACPI_RUNTIME_PM_IPMI_READY_TIMEOUT = 90
+_I2C_ACPI_RUNTIME_PM_IPMI_READY_INTERVAL = 2
 _I2C_ACPI_RUNTIME_PM_IPMI_TRIGGER_ATTEMPTS = 5
 _I2C_ACPI_RUNTIME_PM_QUIET_INTERVAL_SECONDS = 2
 _IPMI_TEGRA_TOPOLOGY_ERROR = "error"
@@ -197,14 +199,14 @@ def _tegra_i2c_runtime_status(tegra_i2c_device_path: Path) -> str | None:
         return None
 
 
-def _run_ipmitool_mc_info(logger) -> tuple[bool, str]:
+def _run_ipmitool_mc_info(logger, timeout_seconds=_I2C_ACPI_RUNTIME_PM_COMMAND_TIMEOUT) -> tuple[bool, str]:
     """Run the IPMI command that exercises the SSIF I2C path."""
     try:
         # Use shell=False to prevent command injection (CWE-78)
         result = subprocess.run(
             ["ipmitool", "mc", "info"], capture_output=True,
             shell=False, text=True, check=False,
-            timeout=_I2C_ACPI_RUNTIME_PM_COMMAND_TIMEOUT
+            timeout=timeout_seconds
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.error(f"ipmitool mc info failed: {exc}")
@@ -218,6 +220,27 @@ def _run_ipmitool_mc_info(logger) -> tuple[bool, str]:
         return (False, "Invalid IPMI device state detected by ipmitool.")
 
     return (True, "")
+
+
+def _wait_for_ipmi_readiness(logger, timeout_seconds=_I2C_ACPI_RUNTIME_PM_IPMI_READY_TIMEOUT,
+                             poll_interval=_I2C_ACPI_RUNTIME_PM_IPMI_READY_INTERVAL):
+    deadline = time.monotonic() + timeout_seconds
+    last_reason = "no IPMI query completed within the time budget"
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, f"IPMI BMC did not become ready within {timeout_seconds}s: {last_reason}"
+        ready, reason = _run_ipmitool_mc_info(
+            logger, timeout_seconds=min(_I2C_ACPI_RUNTIME_PM_COMMAND_TIMEOUT, remaining)
+        )
+        now = time.monotonic()
+        if ready and now <= deadline:
+            return True, ""
+        last_reason = "BMC became ready after the deadline" if ready else reason
+        remaining = deadline - now
+        if remaining <= 0:
+            return False, f"IPMI BMC did not become ready within {timeout_seconds}s: {last_reason}"
+        time.sleep(min(poll_interval, remaining))
 
 
 def is_NVDA0301_present(logger): # pylint: disable=invalid-name
@@ -336,6 +359,12 @@ def test_tegra_i2c_acpi_runtime_pm_irq_safe(_, logger):  # pylint: disable=too-m
 
     if not glt_utils.is_cli_available("ipmitool"):
         GLTCore.GLTTestResult.fail("Please install 'ipmitool' to perform the test.")
+
+    ready, reason = _wait_for_ipmi_readiness(logger)
+    if not ready:
+        GLTCore.GLTTestResult.fail(
+            f"IPMI readiness failed before runtime-PM validation: {reason}"
+        )
 
     config_path = Path(f"/boot/config-{platform.uname().release}")
     try:
