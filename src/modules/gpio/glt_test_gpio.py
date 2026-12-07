@@ -234,11 +234,22 @@ def test_tegra410_gpio_numa_prefix(_, logger):
         )
 
     # Pull every line name from every tegra410 chip via gpioinfo.
+    try:
+        gpioinfo_help = glt_utils.run_command(
+            ["gpioinfo", "--help"], "Failed to inspect gpioinfo command syntax"
+        )
+    except RuntimeError as error:
+        GLTCore.GLTTestResult.fail(str(error))
+    supports_chip_option = "--chip" in gpioinfo_help.stdout
     gpio_names = []
     for chip_name in chips:
+        command = (
+            ["gpioinfo", "--chip", chip_name]
+            if supports_chip_option else ["gpioinfo", chip_name]
+        )
         try:
             info = glt_utils.run_command(
-                ["gpioinfo", chip_name],
+                command,
                 f"Failed to enumerate GPIO line names on {chip_name}",
             )
         except RuntimeError as error:
