@@ -1,5 +1,5 @@
 {
-  "dut_id": "<exact product_serial>",
+  "dut_id": "<effective dut_id>",
   "recovery": "ready",
   "backend": "pmu_pseudo_nmi",
   "cpu": 1,

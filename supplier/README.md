@@ -8,7 +8,7 @@
 
 供应商需要提供：
 
-- 已安装目标内核的隔离 Vera DUT、root、DMI `product_serial` 和恢复方式；
+- 已安装目标内核的隔离 Vera DUT、root、有效 DUT 身份和恢复方式；
 - 与 `uname -r` 匹配的 `/lib/modules/<release>/build`（kernel-devel/headers）；
 - Python 3.10+、编译/模块/日志工具及各阶段用户态命令，完整清单见第 2.2 节；
 - external I2C 所需的工具和显式授权目标；
@@ -17,6 +17,18 @@
 - NMI 所需的 SDEI 或 GIC pseudo-NMI/PMU 后端证据，以及隔离可恢复环境。
 
 不需要完整内核源码。缺少公共/阶段必需依赖时 preflight 阻断真实执行；缺少条件场景输入时保留 SKIP/NOT_RUN/INCONCLUSIVE，不能强行执行或包装成 PASS。
+
+### 1.1 DMI 为空时的 DUT 身份
+
+preflight 优先使用非空 `/sys/class/dmi/id/product_serial`。只有该文件**存在但为空**时，才允许使用运维身份；如果 product_serial 文件不存在或不可读，视为 sysfs/权限异常并阻断，不启用 fallback。由运维为该机器指定一个唯一且稳定的 ID，preflight、NMI 测试模块和 manifest 的 `dut_id` 都必须使用同一值：
+
+```bash
+sudo install -d -m 0755 /etc/greenlit
+printf '%s\n' 'vera-dut-001' | sudo tee /etc/greenlit/vera-dut-id >/dev/null
+sudo chmod 0644 /etc/greenlit/vera-dut-id
+```
+
+ID 必须为 1..128 位字母、数字、`.`、`_`、`-`，并以字母或数字开头。身份文件必须是普通文件；它和所有父目录都必须 root 所有、不能是 symlink、不能 group/world 写入。Vera 的 DMI serial 可能是 root-only，因此应使用 root 运行 check；preflight 会把原始空 serial、有效 `dut_id` 和 `operator_file` 来源分别记录。该文件只解决执行身份绑定，不是硬件真实性或功能验证证据。
 
 ## 2. 安装
 
@@ -97,11 +109,11 @@ sudo cp -a confs/glt-confs.d/. /usr/share/greenlit/confs.d/
 
 ## 3. 检查、执行与回传
 
-无参数或 `check` 只做 preflight 和 dry-run，输出简洁的 READY/NOT_READY、具体 blocker 和下一步，不执行硬件：
+无参数或 `check` 只做 preflight 和 dry-run，输出简洁的 READY/NOT_READY、具体 blocker 和下一步，不执行硬件。Vera 的 DMI/执行路径可能是 root-only，因此使用 root 运行：
 
 ```bash
-python3 supplier/start.py
-python3 supplier/start.py check late-cpu
+sudo -E python3 supplier/start.py
+sudo -E python3 supplier/start.py check late-cpu
 ```
 
 默认真实执行只选择 standard；`run` 内部仍自动进行初始及锁内 preflight、DUT 加锁、严格结果判定和自动输出：
@@ -124,7 +136,7 @@ sudo -E python3 supplier/start.py run nmi-hardlockup --allow-disruptive
 python3 supplier/start.py bundle
 ```
 
-`bundle` 默认读取 `results/`，生成 `vera-supplier-results-<timestamp>.tar.gz`、逐文件 SHA-256 manifest 和整包 SHA-256；manifest 与 tar 使用同一字节快照，不覆盖已有包并拒绝根目录/子项 symlink，也不宣称自动脱敏，分享前仍需人工检查。需要保存一次 check 诊断供回传时，可显式使用 `python3 supplier/start.py check --output results/check`。
+`bundle` 默认读取 `results/`，生成 `vera-supplier-results-<timestamp>.tar.gz`、逐文件 SHA-256 manifest 和整包 SHA-256；manifest 与 tar 使用同一字节快照，不覆盖已有包并拒绝根目录/子项 symlink，也不宣称自动脱敏，分享前仍需人工检查。需要保存一次 check 诊断供回传时，可显式使用 `sudo -E python3 supplier/start.py check --output results/check`。
 
 所有子命令支持 `--json` 输出完整机器报告，包括操作失败时的结构化 ERROR。run 的高级参数仍可覆盖 `--glt`、`--glt-python`、`--ext-dir`、`--output`、`--lock` 和 `--timeout`，正常流程无需提供。
 
@@ -133,14 +145,14 @@ python3 supplier/start.py bundle
 先完成 I2C 目标和 NMI manifest 配置，再生成 preflight；每个阶段执行前都应重新生成，报告仅在 15 分钟及同一 DUT 内有效：
 
 ```bash
-python3 supplier/preflight.py --output /tmp/vera-preflight.json
+sudo -E python3 supplier/preflight.py --output /tmp/vera-preflight.json
 ```
 
 preflight 检查 CPU identity、config/cmdline、headers、分阶段系统命令、GLT/venv Python 依赖和原生 payload、运行时配置、external 脚本、Secure Boot 签名条件、CPU 拓扑、watchdog sysctls、NMI 后端、manifest 和 I2C 目标。缺失系统命令见 `phase_missing_commands`，I2C 条件依赖见 `missing_i2c_commands`，GLT 可执行文件、实际 Python 路径、版本、导入和 payload 错误见 `glt_environment`，各阶段阻断原因见 `phase_blockers`。`standard_ready` 只表示前置满足，**不代表硬件验证通过**。修改软件包、venv、manifest、I2C 目标、CPU 或 watchdog 状态后必须重新生成。
 
 ## 5. Dry-run
 
-`start.py check <phase>` 已包含 dry-run 命令和 preflight，无需 root。底层 `run_vera_tests.py <phase>` 仍可供调试使用，但不是供应商主流程。
+`start.py check <phase>` 已包含 dry-run 命令和 preflight，不执行硬件；Vera 上应使用 root 以读取 DMI 和校验执行路径。底层 `run_vera_tests.py <phase>` 仍可供调试使用，但不是供应商主流程。
 
 ## 6. 高级：真实执行顺序与底层 runner
 
@@ -179,7 +191,7 @@ sudo -E /opt/vera-supplier/venv/bin/python3 supplier/run_vera_tests.py late-cpu 
 
 ### 6.3 NMI perf（先做较短 IRQ-off 场景）
 
-将 `supplier/manifests/vera-nmi-perf.json.example` 复制为 `/etc/greenlit/vera-nmi-perf.json`，填入真实 serial、online CPU 和恢复信息；随后重新生成 preflight。要求：
+将 `supplier/manifests/vera-nmi-perf.json.example` 复制为 `/etc/greenlit/vera-nmi-perf.json`，填入有效 `dut_id`、online CPU 和恢复信息；随后重新生成 preflight。要求：
 
 - `backend=pmu_pseudo_nmi`；
 - `nmi_watchdog=0`、`hardlockup_panic=0`；

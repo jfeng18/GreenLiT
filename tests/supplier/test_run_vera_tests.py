@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -116,8 +117,6 @@ class SupplierRunnerTest(unittest.TestCase):
     def test_manifest_validation_and_identity(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            serial = root / "serial"
-            serial.write_text("board-1\n", encoding="utf-8")
             manifest_path = root / "manifest.json"
             manifest = {
                 "dut_id": "board-1",
@@ -127,21 +126,19 @@ class SupplierRunnerTest(unittest.TestCase):
                 "max_irqoff_ms": 1000,
             }
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            loaded = runner.load_manifest(manifest_path, serial, "nmi-perf")
+            loaded = runner.load_manifest(manifest_path, "board-1", "nmi-perf")
             self.assertEqual(loaded["cpu"], 1)
-            serial.write_text("other-board\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "identity"):
-                runner.load_manifest(manifest_path, serial, "nmi-perf")
-            serial.write_text("board-1\n", encoding="utf-8")
+                runner.load_manifest(manifest_path, "other-board", "nmi-perf")
             manifest["backend"] = "sdei"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "pmu_pseudo_nmi"):
-                runner.load_manifest(manifest_path, serial, "nmi-perf")
+                runner.load_manifest(manifest_path, "board-1", "nmi-perf")
             manifest["backend"] = "pmu_pseudo_nmi"
             manifest["max_irqoff_ms"] = 99
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "100..1000"):
-                runner.load_manifest(manifest_path, serial, "nmi-perf")
+                runner.load_manifest(manifest_path, "board-1", "nmi-perf")
 
     def test_evaluate_tests_distinguishes_all_result_classes(self):
         test_id = runner.LATE_CPU_TEST
@@ -303,6 +300,8 @@ class SupplierRunnerTest(unittest.TestCase):
             "root": "/",
             "generated_at_ns": time.time_ns(),
             "product_serial": "board-1",
+            "dut_id": "board-1",
+            "dut_identity_source": "dmi_product_serial",
             "kernel_release": os.uname().release,
             "standard_ready": True,
             "late_cpu_ready": True,
@@ -331,9 +330,15 @@ class SupplierRunnerTest(unittest.TestCase):
             stale = dict(report, generated_at_ns=time.time_ns() - 20 * 60 * 1_000_000_000)
             with self.assertRaisesRegex(ValueError, "stale"):
                 runner.validate_preflight(stale, root, env)
-            wrong_serial = dict(report, product_serial="other-board")
+            wrong_identity = dict(report, dut_id="other-board")
             with self.assertRaisesRegex(ValueError, "identity"):
-                runner.validate_preflight(wrong_serial, root, env)
+                runner.validate_preflight(wrong_identity, root, env)
+            wrong_source = dict(report, dut_identity_source="operator_file")
+            with self.assertRaisesRegex(ValueError, "identity source"):
+                runner.validate_preflight(wrong_source, root, env)
+            wrong_raw_dmi = dict(report, product_serial="other-board")
+            with self.assertRaisesRegex(ValueError, "raw DMI"):
+                runner.validate_preflight(wrong_raw_dmi, root, env)
             wrong_root = dict(report, root="/tmp/fixture")
             with self.assertRaisesRegex(ValueError, "running DUT root"):
                 runner.validate_preflight(wrong_root, root, env)
@@ -343,6 +348,53 @@ class SupplierRunnerTest(unittest.TestCase):
             changed = dict(report, i2c_targets_hash="0" * 64)
             with self.assertRaisesRegex(ValueError, "changed after preflight"):
                 runner.validate_preflight(changed, root, env)
+
+    def test_operator_dut_id_is_enforced_during_lock_time_validation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "sys/class/dmi/id").mkdir(parents=True)
+            (root / "sys/class/dmi/id/product_serial").write_text("", encoding="utf-8")
+            identity = root / "etc/greenlit/vera-dut-id"
+            identity.parent.mkdir(parents=True)
+            identity.write_text("vera-dut-001\n", encoding="utf-8")
+            firmware = root / "sys/bus/i2c/devices/i2c-1/firmware_node"
+            firmware.mkdir(parents=True)
+            (firmware / "hid").write_text("NVDA2017:00\n", encoding="utf-8")
+            report = dict(
+                self.valid_host_preflight(root), product_serial="",
+                dut_id="vera-dut-001", dut_identity_source="operator_file",
+            )
+            env = {"TEGRA410_I2C_READ_TARGETS": "1:0x50:0x00"}
+            with mock.patch.object(runner, "validate_root_owned_identity_path"):
+                self.assertEqual(
+                    runner.validate_preflight(report, root, env)[0]["address"], 80
+                )
+                identity.write_text("vera-dut-002\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "effective DUT ID"):
+                    runner.validate_preflight(report, root, env)
+                identity.write_text("invalid id", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Operator-assigned DUT ID"):
+                    runner.validate_preflight(report, root, env)
+
+    def test_operator_identity_path_security_branches(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "sys/class/dmi/id").mkdir(parents=True)
+            (root / "sys/class/dmi/id/product_serial").write_text("", encoding="utf-8")
+            identity = root / "etc/greenlit/vera-dut-id"
+            identity.parent.mkdir(parents=True)
+            identity.write_text("vera-dut-001\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not root-owned"):
+                runner.resolve_dut_identity(root)
+            for mode, message in (
+                (stat.S_IFREG | 0o666, "group/world-writable"),
+                (stat.S_IFLNK | 0o777, "symlink"),
+            ):
+                with self.subTest(mode=mode):
+                    metadata = mock.Mock(st_uid=0, st_mode=mode)
+                    with mock.patch.object(Path, "lstat", return_value=metadata):
+                        with self.assertRaisesRegex(ValueError, message):
+                            runner.validate_root_owned_identity_path(identity)
 
     def test_validation_runs_after_lock_and_stale_preflight_stops_execution(self):
         with tempfile.TemporaryDirectory() as temp:

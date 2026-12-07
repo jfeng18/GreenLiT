@@ -46,6 +46,22 @@ class QuickStartTest(unittest.TestCase):
         self.assertIn("x86_64", stdout.getvalue())
         self.assertIn("must not run", stdout.getvalue())
 
+    def test_check_reports_operator_identity_source_without_value(self):
+        report = {
+            "standard_ready": True,
+            "dut_id": "secret-dut-id",
+            "dut_identity_source": "operator_file",
+            "warnings": [],
+        }
+        with mock.patch.object(start.preflight, "collect_preflight", return_value=report), \
+                mock.patch.object(start.run_vera_tests, "run_phase",
+                                  return_value=(0, {"execution_status": "DRY_RUN"})), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            code, _ = start.main(["check"])
+        self.assertEqual(code, 0)
+        self.assertIn("/etc/greenlit/vera-dut-id", stdout.getvalue())
+        self.assertNotIn("secret-dut-id", stdout.getvalue())
+
     def test_check_json_and_saved_reports(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "check"

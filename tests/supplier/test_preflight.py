@@ -55,11 +55,11 @@ class SupplierPreflightTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
 
-    def write_manifest(self, name, backend, maximum):
+    def write_manifest(self, name, backend, maximum, dut_id="board-1"):
         self.write(
             f"etc/greenlit/{name}",
             json.dumps({
-                "dut_id": "board-1",
+                "dut_id": dut_id,
                 "recovery": "ready",
                 "backend": backend,
                 "cpu": 2,
@@ -92,6 +92,9 @@ class SupplierPreflightTest(unittest.TestCase):
         report = self.collect()
         self.assertEqual(report["root"], str(self.root))
         self.assertGreater(report["generated_at_ns"], 0)
+        self.assertEqual(report["dut_id"], "board-1")
+        self.assertEqual(report["dut_identity_source"], "dmi_product_serial")
+        self.assertEqual(report["product_serial"], "board-1")
         self.assertEqual(report["i2c_targets"][0]["address"], 80)
         self.assertEqual(
             report["i2c_targets_hash"],
@@ -273,11 +276,57 @@ class SupplierPreflightTest(unittest.TestCase):
 
     def test_missing_product_serial_blocks_standard_and_late_cpu(self):
         (self.root / "sys/class/dmi/id/product_serial").unlink()
+        self.write("etc/greenlit/vera-dut-id", "vera-dut-001")
         report = self.collect()
         self.assertFalse(report["standard_ready"])
         self.assertFalse(report["late_cpu_ready"])
         self.assertFalse(report["nmi_perf_ready"])
         self.assertFalse(report["nmi_hardlockup_ready"])
+        self.assertIn("DMI product_serial is absent", " ".join(report["blockers"]))
+
+    def test_operator_dut_id_fallback_keeps_dmi_value_separate(self):
+        self.write("sys/class/dmi/id/product_serial", "")
+        self.write("etc/greenlit/vera-dut-id", "vera-dut-001\n")
+        self.write_manifest("vera-nmi-perf.json", "pmu_pseudo_nmi", 1000, "vera-dut-001")
+        self.write_manifest("vera-nmi-watchdog.json", "pmu_pseudo_nmi", 25000, "vera-dut-001")
+        with unittest.mock.patch.object(
+                preflight.run_vera_tests, "validate_root_owned_identity_path"):
+            report = self.collect()
+        self.assertTrue(report["standard_ready"])
+        self.assertTrue(report["late_cpu_ready"])
+        self.assertTrue(report["nmi_perf_ready"])
+        self.assertEqual(report["product_serial"], "")
+        self.assertEqual(report["dut_id"], "vera-dut-001")
+        self.assertEqual(report["dut_identity_source"], "operator_file")
+
+    def test_operator_dut_id_syntax_is_strict(self):
+        self.write("sys/class/dmi/id/product_serial", "")
+        for dut_id in ("", " bad", "-bad", ".bad", "bad id", "bad/id", "a" * 129):
+            with self.subTest(dut_id=dut_id):
+                self.write("etc/greenlit/vera-dut-id", dut_id)
+                with unittest.mock.patch.object(
+                        preflight.run_vera_tests, "validate_root_owned_identity_path"):
+                    report = self.collect()
+                self.assertFalse(report["standard_ready"])
+                blockers = " ".join(report["blockers"])
+                self.assertIn("Operator-assigned DUT ID", blockers)
+                self.assertNotIn("is absent", blockers)
+
+    def test_operator_dut_id_manifest_mismatch_blocks_nmi_only(self):
+        self.write("sys/class/dmi/id/product_serial", "")
+        self.write("etc/greenlit/vera-dut-id", "vera-dut-001")
+        with unittest.mock.patch.object(
+                preflight.run_vera_tests, "validate_root_owned_identity_path"):
+            report = self.collect()
+        self.assertTrue(report["standard_ready"])
+        self.assertFalse(report["nmi_perf_ready"])
+        self.assertIn("effective DUT ID", report["nmi_perf_reason"])
+
+    def test_dmi_product_serial_takes_precedence_over_operator_id(self):
+        self.write("etc/greenlit/vera-dut-id", "vera-dut-001")
+        report = self.collect()
+        self.assertEqual(report["dut_id"], "board-1")
+        self.assertEqual(report["dut_identity_source"], "dmi_product_serial")
 
     def test_unreadable_product_serial_is_a_blocker(self):
         original_read = Path.read_text

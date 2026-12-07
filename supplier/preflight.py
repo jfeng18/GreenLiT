@@ -410,14 +410,18 @@ def collect_preflight(root="/", kernel_release=None, kernel_log=None,
         watchdog_thresh = int(read_text(root, "proc/sys/kernel/watchdog_thresh").strip())
     except (OSError, ValueError) as err:
         nmi_error = f"Cannot read NMI sysctls: {err}"
-    serial_path = root / "sys/class/dmi/id/product_serial"
+    serial = ""
+    dut_id = ""
+    dut_identity_source = "invalid"
     try:
-        serial = serial_path.read_text(encoding="utf-8").strip()
-    except OSError as err:
-        common_blockers.append(f"Cannot read DMI product_serial: {err}")
-        serial = ""
-    if not serial:
-        common_blockers.append("DMI product_serial is missing or empty")
+        dut_id, dut_identity_source, serial = run_vera_tests.resolve_dut_identity(root)
+    except ValueError as err:
+        common_blockers.append(str(err))
+    if not dut_id and dut_identity_source == "missing":
+        common_blockers.append(
+            "DUT identity is missing: DMI product_serial is empty and "
+            f"{root / 'etc/greenlit/vera-dut-id'} is absent"
+        )
     phase_blockers = {
         phase: common_blockers + (
             standard_blockers if phase == "standard" else []
@@ -432,9 +436,7 @@ def collect_preflight(root="/", kernel_release=None, kernel_log=None,
     nmi_perf_reason = nmi_error
     perf_manifest = root / "etc/greenlit/vera-nmi-perf.json"
     try:
-        manifest = run_vera_tests.load_manifest(
-            perf_manifest, serial_path, "nmi-perf"
-        )
+        manifest = run_vera_tests.load_manifest(perf_manifest, dut_id, "nmi-perf")
         pseudo = backend["backends"]["pmu_pseudo_nmi"]
         if nmi_error:
             pass
@@ -458,7 +460,7 @@ def collect_preflight(root="/", kernel_release=None, kernel_log=None,
     hardlockup_manifest = root / "etc/greenlit/vera-nmi-watchdog.json"
     try:
         manifest = run_vera_tests.load_manifest(
-            hardlockup_manifest, serial_path, "nmi-hardlockup"
+            hardlockup_manifest, dut_id, "nmi-hardlockup"
         )
         if nmi_error:
             pass
@@ -554,6 +556,8 @@ def collect_preflight(root="/", kernel_release=None, kernel_log=None,
         "nmi_hardlockup_reason": nmi_hardlockup_reason,
         "i2c_reason": i2c_reason,
         "product_serial": serial,
+        "dut_id": dut_id,
+        "dut_identity_source": dut_identity_source,
     }
 
 

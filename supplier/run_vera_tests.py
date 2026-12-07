@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -142,7 +143,74 @@ def i2c_targets_hash(raw):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def load_manifest(path, serial_path, kind):
+def validate_root_owned_identity_path(path):
+    current = Path(path)
+    while True:
+        metadata = current.lstat()
+        if metadata.st_uid != 0:
+            raise ValueError(f"Operator-assigned DUT ID path is not root-owned: {current}")
+        if stat.S_ISLNK(metadata.st_mode):
+            raise ValueError(f"Operator-assigned DUT ID path contains a symlink: {current}")
+        if metadata.st_mode & 0o022:
+            raise ValueError(
+                f"Operator-assigned DUT ID path is group/world-writable: {current}"
+            )
+        if current.parent == current:
+            break
+        current = current.parent
+
+
+def read_regular_identity_file(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"Operator-assigned DUT ID is not a regular file: {path}")
+        return stream.read()
+
+
+def resolve_dut_identity(root):
+    root = Path(root)
+    serial_path = root / "sys/class/dmi/id/product_serial"
+    try:
+        serial = serial_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError as err:
+        raise ValueError(
+            "DMI product_serial is absent; refusing to fall back because sysfs may be unavailable"
+        ) from err
+    except OSError as err:
+        raise ValueError(f"Cannot read DMI product_serial: {err}") from err
+    if serial:
+        return serial, "dmi_product_serial", serial
+
+    identity_path = root / "etc/greenlit/vera-dut-id"
+    if identity_path.parent.is_dir():
+        validate_root_owned_identity_path(identity_path.parent)
+    try:
+        metadata = identity_path.lstat()
+    except FileNotFoundError:
+        return "", "missing", serial
+    except OSError as err:
+        raise ValueError(f"Cannot validate operator-assigned DUT ID: {err}") from err
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"Operator-assigned DUT ID is not a regular file: {identity_path}")
+    validate_root_owned_identity_path(identity_path)
+    try:
+        dut_id = read_regular_identity_file(identity_path)
+    except OSError as err:
+        raise ValueError(f"Cannot read operator-assigned DUT ID: {err}") from err
+    if dut_id.endswith("\n"):
+        dut_id = dut_id[:-1]
+    if dut_id.endswith("\r"):
+        dut_id = dut_id[:-1]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", dut_id):
+        raise ValueError(
+            "Operator-assigned DUT ID must be 1..128 characters of letters, digits, "
+            "'.', '_' or '-', starting with a letter or digit"
+        )
+    return dut_id, "operator_file", serial
+
+
+def load_manifest(path, expected_dut_id, kind):
     try:
         manifest = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as err:
@@ -152,9 +220,8 @@ def load_manifest(path, serial_path, kind):
     dut_id = manifest.get("dut_id")
     if not isinstance(dut_id, str) or not dut_id.strip():
         raise ValueError("Manifest requires a non-empty dut_id")
-    serial = Path(serial_path).read_text(encoding="utf-8").strip()
-    if not serial or serial != dut_id.strip():
-        raise ValueError("Manifest DUT identity does not match product_serial")
+    if not expected_dut_id or expected_dut_id != dut_id.strip():
+        raise ValueError("Manifest DUT identity does not match the effective DUT ID")
     if manifest.get("recovery") != "ready":
         raise ValueError("Manifest requires recovery=ready")
     backend = manifest.get("backend")
@@ -383,10 +450,13 @@ def validate_preflight(report, host_root, env):
     for field in ("standard_ready", "late_cpu_ready", "nmi_perf_ready", "nmi_hardlockup_ready", "i2c_ready"):
         if not isinstance(report.get(field), bool):
             raise ValueError(f"Preflight field must be boolean: {field}")
-    serial_path = Path(host_root) / "sys/class/dmi/id/product_serial"
-    serial = serial_path.read_text(encoding="utf-8").strip()
-    if not serial or report.get("product_serial") != serial:
-        raise ValueError("Preflight DUT identity is stale or does not match product_serial")
+    dut_id, identity_source, serial = resolve_dut_identity(host_root)
+    if not dut_id or report.get("dut_id") != dut_id:
+        raise ValueError("Preflight DUT identity is stale or does not match the effective DUT ID")
+    if report.get("product_serial") != serial:
+        raise ValueError("Preflight raw DMI identity is stale")
+    if report.get("dut_identity_source") != identity_source:
+        raise ValueError("Preflight DUT identity source changed after preflight")
     if report.get("kernel_release") != os.uname().release:
         raise ValueError("Preflight kernel release is stale")
     generated = report.get("generated_at_ns")

@@ -26,6 +26,7 @@ from pathlib import Path
 
 from common import glt_core as GLTCore
 from common import glt_utils
+from common import vera_dut_identity
 from common.cpu_topology import parse_cpu_mask
 from common.nv_device import NvDev
 
@@ -35,6 +36,7 @@ NMI_PERF_MODULE_STATE_PATH = Path("/sys/module") / NMI_PERF_MODULE
 NMI_PERF_DEVICE = "/dev/glt_vera_nmi_perf"
 NMI_PERF_MANIFEST_PATH = Path("/etc/greenlit/vera-nmi-perf.json")
 DMI_SERIAL_PATH = Path("/sys/class/dmi/id/product_serial")
+OPERATOR_DUT_ID_PATH = Path("/etc/greenlit/vera-dut-id")
 CPU_SYSFS_ROOT = Path("/sys/devices/system/cpu")
 NMI_PERF_MAX_IRQOFF_MS = 1000
 NMI_PERF_MIN_IRQOFF_MS = 100
@@ -72,7 +74,8 @@ def _read_cmdline():
     return Path("/proc/cmdline").read_text(encoding="utf-8")
 
 
-def _load_manifest(manifest_path, serial_path):
+def _load_manifest(manifest_path, serial_path, operator_id_path=OPERATOR_DUT_ID_PATH,
+                   enforce_operator_ownership=True):
     try:
         manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as err:
@@ -82,8 +85,10 @@ def _load_manifest(manifest_path, serial_path):
     dut_id = manifest.get("dut_id")
     if not isinstance(dut_id, str) or not dut_id.strip():
         raise ValueError("NMI perf DUT manifest requires a non-empty dut_id")
-    serial = Path(serial_path).read_text(encoding="utf-8").strip()
-    if not serial or serial != dut_id.strip():
+    effective_id, _source, _serial = vera_dut_identity.resolve_dut_identity(
+        serial_path, operator_id_path, enforce_operator_ownership
+    )
+    if not effective_id or effective_id != dut_id.strip():
         raise ValueError("NMI perf DUT manifest does not match the running DUT identity")
     if manifest.get("recovery") != "ready":
         raise ValueError("NMI perf DUT manifest requires recovery=ready")
@@ -172,7 +177,9 @@ def _evaluate_trigger(trigger, cpu_id, duration_ms):
 
 
 def _run_nmi_perf_probe(logger, manifest_path=NMI_PERF_MANIFEST_PATH,
-                        serial_path=DMI_SERIAL_PATH, cpu_root=CPU_SYSFS_ROOT,
+                        serial_path=DMI_SERIAL_PATH,
+                        operator_id_path=OPERATOR_DUT_ID_PATH,
+                        enforce_operator_ownership=True, cpu_root=CPU_SYSFS_ROOT,
                         module_dir=NMI_PERF_MODULE_PATH,
                         module_state_path=NMI_PERF_MODULE_STATE_PATH,
                         headers_root=Path("/lib/modules"), kernel_release=None,
@@ -183,7 +190,9 @@ def _run_nmi_perf_probe(logger, manifest_path=NMI_PERF_MANIFEST_PATH,
     module_state_path = Path(module_state_path)
 
     try:
-        cpu_id, max_irqoff = _load_manifest(manifest_path, serial_path)
+        cpu_id, max_irqoff = _load_manifest(
+            manifest_path, serial_path, operator_id_path, enforce_operator_ownership
+        )
         config_text = _read_kernel_config_text()
         cmdline = _read_cmdline()
         backend_reason = _pseudo_nmi_reason(

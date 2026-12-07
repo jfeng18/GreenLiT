@@ -191,7 +191,7 @@ def setup_environment_secure(args):
         f"Config: {config_dir}",
         "Missing standard commands: " + (", ".join(missing) if missing else "none"),
         "Hardware execution: NOT_RUN",
-        "Next: python3 supplier/start.py check",
+        "Next: sudo -E python3 supplier/start.py check",
     ]
     return 0, report, "\n".join(lines)
 
@@ -200,6 +200,15 @@ def check_summary(report, phase):
     preflight_report = report["preflight"]
     ready = preflight_report.get(READY_FIELDS[phase]) is True
     lines = [f"Vera environment ({phase}): {'READY' if ready else 'NOT_READY'}"]
+    identity_source = preflight_report.get("dut_identity_source")
+    if identity_source == "dmi_product_serial":
+        lines.append("DUT identity: DMI product_serial")
+    elif identity_source == "operator_file":
+        lines.append("DUT identity: operator-assigned (/etc/greenlit/vera-dut-id)")
+    elif identity_source == "invalid":
+        lines.append("DUT identity: invalid; resolve the identity blocker below")
+    elif identity_source == "missing":
+        lines.append("DUT identity: missing; create the operator ID or provide DMI serial")
     backend = preflight_report.get("nmi_backend", {})
     if backend.get("status") == "NOT_VERA":
         lines.append("Platform: NOT_VERA; hardware tests must not run")

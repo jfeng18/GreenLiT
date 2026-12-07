@@ -140,6 +140,7 @@ class TestNmiPerfRuntime(GLTTestBase):
         self.root = Path(self.temp_dir.name)
         self.manifest_path = self.root / "manifest.json"
         self.serial_path = self.root / "serial"
+        self.operator_path = self.root / "operator-id"
         self.cpu_root = self.root / "cpus"
         self.proc_root = self.root / "proc"
         self.module_dir = self.root / "module"
@@ -224,6 +225,8 @@ class TestNmiPerfRuntime(GLTTestBase):
             self.mock_logger,
             manifest_path=self.manifest_path,
             serial_path=self.serial_path,
+            operator_id_path=self.operator_path,
+            enforce_operator_ownership=False,
             cpu_root=self.cpu_root,
             module_dir=self.module_dir,
             module_state_path=self.module_state,
@@ -312,6 +315,26 @@ class TestNmiPerfRuntime(GLTTestBase):
     def test_manifest_mismatch_skips_before_build(self):
         self.serial_path.write_text("other-board\n", encoding="utf-8")
         self.assertEqual(self.run_runtime()[0], "skip")
+        self.mock_run.assert_not_called()
+
+    def test_operator_identity_matches_empty_dmi_before_build(self):
+        self.serial_path.write_text("", encoding="utf-8")
+        self.operator_path.write_text("board-1\n", encoding="utf-8")
+        self.assertEqual(self.run_runtime()[0], "pass")
+        self.assertTrue(self.mock_run.called)
+
+    def test_operator_identity_mismatch_skips_before_build(self):
+        self.serial_path.write_text("", encoding="utf-8")
+        self.operator_path.write_text("other-board\n", encoding="utf-8")
+        self.assertEqual(self.run_runtime()[0], "skip")
+        self.mock_run.assert_not_called()
+
+    def test_missing_dmi_does_not_fall_back_to_operator_identity(self):
+        self.serial_path.unlink()
+        self.operator_path.write_text("board-1\n", encoding="utf-8")
+        outcome, reason = self.run_runtime()
+        self.assertEqual(outcome, "skip")
+        self.assertIn("DMI product_serial is absent", reason)
         self.mock_run.assert_not_called()
 
     def test_manifest_requires_explicit_irqoff_limit(self):
