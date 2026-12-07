@@ -29,6 +29,9 @@ def parse_cpu_identity(cpuinfo_text):
     )
     part_match = re.search(r"^CPU part\s*:\s*(\S+)", cpuinfo_text, re.MULTILINE)
     if implementer_match is None or part_match is None:
+        generic = re.search(r"^(model name|vendor_id)\s*:\s*(\S+)", cpuinfo_text, re.MULTILINE)
+        if implementer_match is None and part_match is None and generic:
+            return {"implementer": "", "part": "", "vera_olympus": False}
         raise PreflightError("Cannot identify CPU implementer and part from cpuinfo")
     implementer = implementer_match.group(1).lower()
     part = part_match.group(1).lower()

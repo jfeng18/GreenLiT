@@ -476,7 +476,7 @@ class SupplierRunnerTest(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("export TEGRA410_I2C_READ_TARGETS", env_example)
-        self.assertIn("--glt /tmp/vera-glt-venv/bin/glt-test-suite", readme)
+        self.assertIn("--glt /opt/vera-supplier/venv/bin/glt-test-suite", readme)
         self.assertIn("重新生成 preflight", readme)
 
     def test_namespace_path_is_not_accepted_as_i2c_hid(self):

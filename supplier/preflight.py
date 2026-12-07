@@ -6,6 +6,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -18,7 +19,7 @@ except ImportError:
     import nmi_preflight
     import run_vera_tests
 
-DEFAULT_GLT = "/tmp/vera-glt-venv/bin/glt-test-suite"
+DEFAULT_GLT = "/opt/vera-supplier/venv/bin/glt-test-suite"
 DEFAULT_EXT_DIR = str(Path(__file__).resolve().parent.parent / "external_tests")
 COMMON_COMMANDS = (
     "make", "uname", "insmod", "rmmod", "journalctl", "grep", "sh", "bash",
@@ -83,6 +84,27 @@ print(json.dumps(result))
 """
 
 
+def validate_root_owned_path(path):
+    if os.geteuid() != 0:
+        return
+    candidate = Path(path)
+    try:
+        resolved = candidate.resolve(strict=True)
+        for current_path in (candidate, resolved):
+            current = current_path
+            while True:
+                metadata = current.lstat()
+                if metadata.st_uid != 0:
+                    raise ValueError(f"Root execution path has a non-root-owned component: {current}")
+                if not stat.S_ISLNK(metadata.st_mode) and metadata.st_mode & 0o022:
+                    raise ValueError(f"Root execution path is group/world-writable: {current}")
+                if current.parent == current:
+                    break
+                current = current.parent
+    except OSError as err:
+        raise ValueError(f"Cannot validate root execution path {candidate}: {err}") from err
+
+
 def probe_glt_environment(glt=DEFAULT_GLT, glt_python=None,
                           command_checker=shutil.which, runner=subprocess.run):
     result = {
@@ -110,6 +132,12 @@ def probe_glt_environment(glt=DEFAULT_GLT, glt_python=None,
         result["error"] = f"GreenLiT venv Python is missing or not executable: {python}"
         return result
     result["python"] = resolved_python
+    try:
+        validate_root_owned_path(resolved_glt)
+        validate_root_owned_path(resolved_python)
+    except ValueError as err:
+        result["error"] = str(err)
+        return result
     try:
         completed = runner(
             [resolved_python, "-c", PYTHON_PROBE],
@@ -299,7 +327,10 @@ def collect_preflight(root="/", kernel_release=None, kernel_log=None,
             "nmi_hardlockup_ready": False,
             "i2c_ready": False,
             "hardware_verified": False,
-            "blockers": ["CPU identity is not NVIDIA Olympus"],
+            "blockers": [
+                "CPU identity is not NVIDIA Olympus "
+                f"(host architecture: {platform.machine() or 'unknown'})"
+            ],
             "warnings": warnings,
             "nmi_backend": backend,
         }

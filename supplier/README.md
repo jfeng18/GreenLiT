@@ -2,7 +2,7 @@
 
 本目录包含统一的 GreenLiT 测试源树、只读 preflight、分阶段 runner、manifest 模板和严格结果报告。目标环境是供应商的 Vera/Olympus 服务器，运行 `vera-6.6-vendor-test-ready` 内核（核对时 HEAD 为 `7dad66dcf781`）。
 
-**当前包仅在本地完成离线验证，未在供应商 DUT 上执行。** runner 默认 dry-run，真实执行必须显式授权，late-CPU/NMI 还需要单独允许 disruptive。
+**当前包仅在本地及非 Vera 陌生环境完成流程验证，未在供应商 Vera DUT 上执行。** 无参数默认 check/dry-run，真实执行必须显式使用 `run`，late-CPU/NMI 还需要单独允许 disruptive。
 
 ## 1. 输入与边界
 
@@ -10,7 +10,7 @@
 
 - 已安装目标内核的隔离 Vera DUT、root、DMI `product_serial` 和恢复方式；
 - 与 `uname -r` 匹配的 `/lib/modules/<release>/build`（kernel-devel/headers）；
-- Python 3.10+、编译/模块/日志工具及各阶段用户态命令，完整清单见第 2.1 节；
+- Python 3.10+、编译/模块/日志工具及各阶段用户态命令，完整清单见第 2.2 节；
 - external I2C 所需的工具和显式授权目标；
 - Secure Boot 环境下的模块签名配置；
 - late-CPU 所需的初始 offline Olympus CPU；
@@ -20,7 +20,25 @@
 
 ## 2. 安装
 
-### 2.1 系统软件包与工具
+### 2.1 一键准备
+
+在源树根目录执行一次：
+
+```bash
+sudo -E python3 supplier/start.py setup
+```
+
+`setup` 自动创建或复用 `/opt/vera-supplier/venv`、安装当前源树和 Python 依赖、准备 `/usr/share/greenlit/confs.d`，然后实际检查 GLT Python 导入和原生 payload。已有 venv 可复用；已有但内容不同的配置会被拒绝覆盖。以 root 运行时，执行路径及其父目录必须 root 所有且不允许 group/world 写入，因此不会复用 `/tmp` 下的不可信环境。它不安装系统包、不执行硬件测试，缺少的系统命令会单独列出。
+
+离线环境在 wheelhouse 已准备好时使用：
+
+```bash
+sudo -E python3 supplier/start.py setup --wheelhouse /path/to/wheelhouse
+```
+
+以下内容是排障和手动准备参考，正常流程不需要逐条执行。
+
+### 2.2 系统软件包与工具
 
 以下是当前选定测试的实际能力要求；常见包名仅作提示，以发行版仓库为准。preflight 检查的是命令/文件是否真实可用，不要求必须来自某个包管理器。
 
@@ -37,15 +55,15 @@
 
 `CONFIG_MEMCPY_KUNIT_TEST=m` 时 standard 还需要 `modprobe`。不需要为了当前执行包安装完整 `install.sh` 中的 QEMU、libvirt、bpftrace、kexec 等无关组件；真实 UCE、panic/kdump 等未选场景也不会因此变为已覆盖。
 
-### 2.2 Python 环境
+### 2.3 手动 Python 环境（setup 已自动执行）
 
 在测试源树根目录执行。需要 Python 3.10+，以及可用的 `venv` 和 `pip`；它们由发行版的 Python 软件包提供，不能用其他机器或其他 Python 环境的安装结果代替：
 
 ```bash
 python3 --version
 python3 -m pip --version
-python3 -m venv /tmp/vera-glt-venv
-/tmp/vera-glt-venv/bin/pip install .
+python3 -m venv /opt/vera-supplier/venv
+/opt/vera-supplier/venv/bin/pip install .
 ```
 
 `pip install .` 会安装 GreenLiT 及其 Python 依赖 `PyYAML`、`packaging`。DUT 不能访问 Python 包源时，在可联网且 Python 版本/aarch64 架构与 DUT 匹配的机器上，于源树根目录准备 wheelhouse（必须包含 `poetry-core` 构建依赖）：
@@ -57,10 +75,10 @@ python3 -m pip download --dest /path/to/wheelhouse . poetry-core
 把整个 wheelhouse 和源树安全复制到 DUT 后，在 DUT 源树根目录执行：
 
 ```bash
-/tmp/vera-glt-venv/bin/pip install --no-index --find-links /path/to/wheelhouse .
+/opt/vera-supplier/venv/bin/pip install --no-index --find-links /path/to/wheelhouse .
 ```
 
-### 2.3 GreenLiT 运行时配置
+### 2.4 GreenLiT 运行时配置（setup 已自动执行）
 
 `pip install .` 不会自动创建 `/usr/share/greenlit/confs.d`，而 GLT 启动会读取该目录。在线或离线安装后都在源树根目录执行一次：
 
@@ -71,32 +89,46 @@ sudo cp -a confs/glt-confs.d/. /usr/share/greenlit/confs.d/
 
 运行时使用：
 
-- native 测试：`/tmp/vera-glt-venv/bin/glt-test-suite`；
+- native 测试：`/opt/vera-supplier/venv/bin/glt-test-suite`；
 - external 测试目录：自动取源树内的 `external_tests`，无需安装 systemd service；
 - runner 中的 Python 模块均只使用标准库和源树内文件。
 
 `pip install .` **只处理 Python 环境**，不会安装系统工具或完成上述配置。`start.py` 和 `preflight.py` 会检查实际 GLT 入口对应的 venv Python，实际导入 `greenlit`、`modules`、`yaml`、`packaging`，检查原生 probe payload、external 脚本执行位和配置目录；缺失项会在执行测试前列入 `blockers`。
 
-## 3. 一键执行
+## 3. 检查、执行与回传
 
-默认只做 preflight 和 dry-run，不执行硬件：
+无参数或 `check` 只做 preflight 和 dry-run，输出简洁的 READY/NOT_READY、具体 blocker 和下一步，不执行硬件：
 
 ```bash
 python3 supplier/start.py
+python3 supplier/start.py check late-cpu
 ```
 
-每个阶段真实执行只需一条短命令：
+默认真实执行只选择 standard；`run` 内部仍自动进行初始及锁内 preflight、DUT 加锁、严格结果判定和自动输出：
 
 ```bash
-sudo -E python3 supplier/start.py standard --execute
-sudo -E python3 supplier/start.py late-cpu --execute --allow-disruptive
-sudo -E python3 supplier/start.py nmi-perf --execute --allow-disruptive
-sudo -E python3 supplier/start.py nmi-hardlockup --execute --allow-disruptive
+sudo -E python3 supplier/start.py run
 ```
 
-`start.py` 自动处理 preflight、`glt-test-suite` 路径、DUT 锁和 `results/<phase>-<timestamp>` 输出目录，并在锁内重新采集 preflight。非 standard 阶段仍需单独的 phase 名称和显式 `--allow-disruptive`，不会默认执行 NMI。若使用其他 GLT 安装位置，追加 `--glt <path>`；venv Python 默认取该入口同目录的 `python`，也可用 `--glt-python <path>` 显式指定。高级参数仍可覆盖 `--output`、`--ext-dir`、`--lock` 和 `--timeout`。
+late-CPU/NMI 仍需逐阶段显式授权，绝不自动串跑：
 
-## 4. 只读 preflight
+```bash
+sudo -E python3 supplier/start.py run late-cpu --allow-disruptive
+sudo -E python3 supplier/start.py run nmi-perf --allow-disruptive
+sudo -E python3 supplier/start.py run nmi-hardlockup --allow-disruptive
+```
+
+执行后自动收集回传包：
+
+```bash
+python3 supplier/start.py bundle
+```
+
+`bundle` 默认读取 `results/`，生成 `vera-supplier-results-<timestamp>.tar.gz`、逐文件 SHA-256 manifest 和整包 SHA-256；manifest 与 tar 使用同一字节快照，不覆盖已有包并拒绝根目录/子项 symlink，也不宣称自动脱敏，分享前仍需人工检查。需要保存一次 check 诊断供回传时，可显式使用 `python3 supplier/start.py check --output results/check`。
+
+所有子命令支持 `--json` 输出完整机器报告，包括操作失败时的结构化 ERROR。run 的高级参数仍可覆盖 `--glt`、`--glt-python`、`--ext-dir`、`--output`、`--lock` 和 `--timeout`，正常流程无需提供。
+
+## 4. 高级：只读 preflight JSON
 
 先完成 I2C 目标和 NMI manifest 配置，再生成 preflight；每个阶段执行前都应重新生成，报告仅在 15 分钟及同一 DUT 内有效：
 
@@ -108,16 +140,9 @@ preflight 检查 CPU identity、config/cmdline、headers、分阶段系统命令
 
 ## 5. Dry-run
 
-无需 root，不执行测试：
+`start.py check <phase>` 已包含 dry-run 命令和 preflight，无需 root。底层 `run_vera_tests.py <phase>` 仍可供调试使用，但不是供应商主流程。
 
-```bash
-python3 supplier/run_vera_tests.py standard
-python3 supplier/run_vera_tests.py late-cpu
-python3 supplier/run_vera_tests.py nmi-perf
-python3 supplier/run_vera_tests.py nmi-hardlockup
-```
-
-## 6. 真实执行顺序
+## 6. 高级：真实执行顺序与底层 runner
 
 ### 6.1 Standard
 
@@ -130,8 +155,8 @@ source supplier/manifests/i2c-targets.env.example  # 必须先改成真实授权
 未设置目标时，runner 不执行 external I2C，阶段结果为 INCONCLUSIVE；其他 standard 测试可独立报告，但不能据此把 I2C 判为 PASS。
 
 ```bash
-sudo -E /tmp/vera-glt-venv/bin/python3 supplier/run_vera_tests.py standard \
-  --glt /tmp/vera-glt-venv/bin/glt-test-suite \
+sudo -E /opt/vera-supplier/venv/bin/python3 supplier/run_vera_tests.py standard \
+  --glt /opt/vera-supplier/venv/bin/glt-test-suite \
   --execute \
   --preflight /tmp/vera-preflight.json \
   --output results/standard-$(date +%Y%m%d-%H%M%S) \
@@ -143,8 +168,8 @@ standard 覆盖合同中的 native standard 测试和 external PMU/I2C，不执�
 ### 6.2 Late-CPU
 
 ```bash
-sudo -E /tmp/vera-glt-venv/bin/python3 supplier/run_vera_tests.py late-cpu \
-  --glt /tmp/vera-glt-venv/bin/glt-test-suite \
+sudo -E /opt/vera-supplier/venv/bin/python3 supplier/run_vera_tests.py late-cpu \
+  --glt /opt/vera-supplier/venv/bin/glt-test-suite \
   --execute --allow-disruptive \
   --preflight /tmp/vera-preflight.json \
   --output results/late-cpu-$(date +%Y%m%d-%H%M%S)
@@ -161,8 +186,8 @@ sudo -E /tmp/vera-glt-venv/bin/python3 supplier/run_vera_tests.py late-cpu \
 - pseudo-NMI config/cmdline/current-boot 证据完整。
 
 ```bash
-sudo -E /tmp/vera-glt-venv/bin/python3 supplier/run_vera_tests.py nmi-perf \
-  --glt /tmp/vera-glt-venv/bin/glt-test-suite \
+sudo -E /opt/vera-supplier/venv/bin/python3 supplier/run_vera_tests.py nmi-perf \
+  --glt /opt/vera-supplier/venv/bin/glt-test-suite \
   --execute --allow-disruptive \
   --preflight /tmp/vera-preflight.json \
   --output results/nmi-perf-$(date +%Y%m%d-%H%M%S)
@@ -175,8 +200,8 @@ PASS 要求 `total>0`、`nmi==total`、`irqoff_nmi==irqoff`、`module_irqoff_nmi
 将 `supplier/manifests/vera-nmi-watchdog.json.example` 复制为 `/etc/greenlit/vera-nmi-watchdog.json`，随后重新生成 preflight。可把 backend 改为 `pmu_pseudo_nmi`，但必须与实际后端一致。要求 `nmi_watchdog=1`、`hardlockup_panic=0`。
 
 ```bash
-sudo -E /tmp/vera-glt-venv/bin/python3 supplier/run_vera_tests.py nmi-hardlockup \
-  --glt /tmp/vera-glt-venv/bin/glt-test-suite \
+sudo -E /opt/vera-supplier/venv/bin/python3 supplier/run_vera_tests.py nmi-hardlockup \
+  --glt /opt/vera-supplier/venv/bin/glt-test-suite \
   --execute --allow-disruptive \
   --preflight /tmp/vera-preflight.json \
   --output results/nmi-hardlockup-$(date +%Y%m%d-%H%M%S)

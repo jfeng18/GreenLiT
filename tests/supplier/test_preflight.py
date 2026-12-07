@@ -206,6 +206,26 @@ class SupplierPreflightTest(unittest.TestCase):
         self.assertFalse(report["ready"])
         self.assertIn("executable is missing", report["error"])
 
+    def test_root_probe_rejects_unsafe_venv_before_execution(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            glt = root / "bin/glt-test-suite"
+            python = root / "bin/python"
+            glt.parent.mkdir()
+            glt.write_text("", encoding="utf-8")
+            python.write_text("", encoding="utf-8")
+            glt.chmod(0o755)
+            python.chmod(0o755)
+            runner = unittest.mock.Mock()
+            with unittest.mock.patch.object(preflight.os, "geteuid", return_value=0):
+                report = preflight.probe_glt_environment(
+                    glt=str(glt), glt_python=str(python),
+                    command_checker=lambda name: name, runner=runner,
+                )
+            self.assertFalse(report["ready"])
+            self.assertIn("Root execution path", report["error"])
+            runner.assert_not_called()
+
     def test_unready_glt_environment_blocks_every_phase(self):
         report = self.collect(
             glt_checker=lambda **_kwargs: {"ready": False, "error": "missing yaml"}
@@ -394,6 +414,15 @@ class SupplierPreflightTest(unittest.TestCase):
         report = preflight.probe_external_tests(self.root / "external")
         self.assertTrue(report["pmu_ready"])
         self.assertFalse(report["i2c_ready"])
+
+    def test_generic_x86_cpu_is_reported_as_not_vera(self):
+        self.write("proc/cpuinfo", "vendor_id : GenuineIntel\nmodel name : AMD EPYC\n")
+        with unittest.mock.patch.object(preflight.platform, "machine", return_value="x86_64"):
+            report = self.collect()
+        self.assertFalse(report["standard_ready"])
+        self.assertEqual(report["nmi_backend"]["status"], "NOT_VERA")
+        self.assertIn("x86_64", " ".join(report["blockers"]))
+        self.assertIn("not NVIDIA Olympus", " ".join(report["blockers"]))
 
     def test_non_olympus_cpu_is_rejected(self):
         self.write("proc/cpuinfo", "CPU implementer : 0x41\nCPU part : 0x010\n")
