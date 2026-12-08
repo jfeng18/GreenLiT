@@ -3,6 +3,7 @@
 
 import contextlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -424,6 +425,21 @@ class TestI2cAcpiRuntimePm(GLTTestBase):
         self.assertIn("within 90s", reason)
         sleep.assert_not_called()
 
+    def test_ipmi_query_logs_elapsed_and_timeout(self):
+        """Each IPMI query records return code, elapsed time, and timeout."""
+        mock = GLTTestBase.unittest.mock
+        logger = mock.Mock()
+        completed = subprocess.CompletedProcess(
+            ["ipmitool", "mc", "info"], 0, stdout="Device Available          : yes\n",
+            stderr="",
+        )
+        with mock.patch.object(i2c_tests.subprocess, "run", return_value=completed), \
+                mock.patch.object(i2c_tests.time, "monotonic", side_effect=[10.0, 10.25]):
+            ready, _ = i2c_tests._run_ipmitool_mc_info(logger, timeout_seconds=3)
+        self.assertTrue(ready)
+        self.assertIn("elapsed=%.3fs", logger.info.call_args.args[0])
+        self.assertEqual(logger.info.call_args.args[1:4], (0, 0.25, 3))
+
     def test_ipmi_readiness_rejects_success_after_deadline(self):
         """The final query is bounded by the remaining budget and cannot finish late."""
         mock = GLTTestBase.unittest.mock
@@ -748,6 +764,17 @@ class TestI2cAcpiRuntimePm(GLTTestBase):
         mocks.get_kernel_log.assert_any_call()
         mocks.get_kernel_log.assert_any_call(mocks.checkpoint)
 
+    def test_runtime_test_logs_readiness_and_each_trigger(self):
+        """Diagnostics include readiness completion and per-trigger runtime state."""
+        self._run_runtime_test()
+        messages = [
+            call.args[0] % call.args[1:]
+            for call in self.mock_logger.info.call_args_list
+        ]
+        self.assertTrue(any("IPMI readiness complete" in message for message in messages))
+        self.assertTrue(any("IPMI trigger attempt 1/5" in message for message in messages))
+        self.assertTrue(any("runtime_status=suspended" in message for message in messages))
+
     def test_runtime_test_fails_when_topology_inspection_errors(self):
         """Topology inspection errors fail instead of being treated as unsupported HW."""
         with self.assertRaises(GLTCore.GLTTestFail) as context:
@@ -829,12 +856,14 @@ class TestI2cAcpiRuntimePm(GLTTestBase):
 
     def test_runtime_test_fails_when_ipmitool_command_fails(self):
         """Runtime test fails when the trigger command fails."""
-        with self.assertRaises(GLTCore.GLTTestFail):
+        with self.assertRaises(GLTCore.GLTTestFail) as context:
             self._run_runtime_test(
                 run_returncode=1,
                 run_stderr="ipmi error",
                 run_stdout="",
             )
+        self.assertIn("trigger attempt 1/5", str(context.exception))
+        self.assertIn("runtime_status=suspended", str(context.exception))
 
     def test_runtime_test_skips_when_not_acpi_booted(self):
         """Non-ACPI boots are out of scope for this Tegra I2C ACPI test."""

@@ -201,6 +201,7 @@ def _tegra_i2c_runtime_status(tegra_i2c_device_path: Path) -> str | None:
 
 def _run_ipmitool_mc_info(logger, timeout_seconds=_I2C_ACPI_RUNTIME_PM_COMMAND_TIMEOUT) -> tuple[bool, str]:
     """Run the IPMI command that exercises the SSIF I2C path."""
+    started = time.monotonic()
     try:
         # Use shell=False to prevent command injection (CWE-78)
         result = subprocess.run(
@@ -209,8 +210,17 @@ def _run_ipmitool_mc_info(logger, timeout_seconds=_I2C_ACPI_RUNTIME_PM_COMMAND_T
             timeout=timeout_seconds
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.error(f"ipmitool mc info failed: {exc}")
+        elapsed = time.monotonic() - started
+        logger.error(
+            "ipmitool mc info failed: %s (elapsed=%.3fs timeout=%.3fs)",
+            exc, elapsed, timeout_seconds,
+        )
         return (False, f"ipmitool mc info failed; cannot exercise Tegra I2C: {exc}")
+    elapsed = time.monotonic() - started
+    logger.info(
+        "ipmitool mc info: returncode=%d elapsed=%.3fs timeout=%.3fs",
+        result.returncode, elapsed, timeout_seconds,
+    )
     if result.returncode != 0:
         logger.error(result.stdout)
         logger.error(result.stderr)
@@ -226,20 +236,24 @@ def _wait_for_ipmi_readiness(logger, timeout_seconds=_I2C_ACPI_RUNTIME_PM_IPMI_R
                              poll_interval=_I2C_ACPI_RUNTIME_PM_IPMI_READY_INTERVAL):
     deadline = time.monotonic() + timeout_seconds
     last_reason = "no IPMI query completed within the time budget"
+    attempt = 1
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False, f"IPMI BMC did not become ready within {timeout_seconds}s: {last_reason}"
+        logger.info("IPMI readiness attempt %d: remaining=%.3fs", attempt, remaining)
         ready, reason = _run_ipmitool_mc_info(
             logger, timeout_seconds=min(_I2C_ACPI_RUNTIME_PM_COMMAND_TIMEOUT, remaining)
         )
         now = time.monotonic()
+        logger.info("IPMI readiness attempt %d: ready=%s", attempt, ready)
         if ready and now <= deadline:
             return True, ""
         last_reason = "BMC became ready after the deadline" if ready else reason
         remaining = deadline - now
         if remaining <= 0:
             return False, f"IPMI BMC did not become ready within {timeout_seconds}s: {last_reason}"
+        attempt += 1
         time.sleep(min(poll_interval, remaining))
 
 
@@ -365,6 +379,7 @@ def test_tegra_i2c_acpi_runtime_pm_irq_safe(_, logger):  # pylint: disable=too-m
         GLTCore.GLTTestResult.fail(
             f"IPMI readiness failed before runtime-PM validation: {reason}"
         )
+    logger.info("IPMI readiness complete; starting runtime-PM validation")
 
     config_path = Path(f"/boot/config-{platform.uname().release}")
     try:
@@ -398,14 +413,23 @@ def test_tegra_i2c_acpi_runtime_pm_irq_safe(_, logger):  # pylint: disable=too-m
 
     saw_suspended_at_trigger = False
     runtime_status_at_trigger = None
-    for _ in range(_I2C_ACPI_RUNTIME_PM_IPMI_TRIGGER_ATTEMPTS):
+    for attempt in range(1, _I2C_ACPI_RUNTIME_PM_IPMI_TRIGGER_ATTEMPTS + 1):
         time.sleep(_I2C_ACPI_RUNTIME_PM_QUIET_INTERVAL_SECONDS)
         runtime_status_at_trigger = _tegra_i2c_runtime_status(tegra_i2c_path)
+        logger.info(
+            "IPMI trigger attempt %d/%d: runtime_status=%s",
+            attempt, _I2C_ACPI_RUNTIME_PM_IPMI_TRIGGER_ATTEMPTS,
+            runtime_status_at_trigger,
+        )
         if runtime_status_at_trigger == "suspended":
             saw_suspended_at_trigger = True
         ok, reason = _run_ipmitool_mc_info(logger)
         if not ok:
-            GLTCore.GLTTestResult.fail(reason)
+            GLTCore.GLTTestResult.fail(
+                f"IPMI trigger attempt {attempt}/"
+                f"{_I2C_ACPI_RUNTIME_PM_IPMI_TRIGGER_ATTEMPTS} failed: {reason}; "
+                f"runtime_status={runtime_status_at_trigger}"
+            )
 
     bug_reason = (
         "Found sleeping-while-atomic BUG in kernel log during Tegra I2C "
