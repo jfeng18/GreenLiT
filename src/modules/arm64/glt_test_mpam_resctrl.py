@@ -23,6 +23,7 @@ import mmap
 import os
 import platform
 import re
+from pathlib import Path
 import signal
 import stat
 import struct
@@ -32,6 +33,7 @@ import time
 
 from common import glt_core as GLTCore
 from common import glt_utils
+from common import mpam_utils
 from common import resctrl_utils
 from common.nv_device import NvDev
 from scripts import check_kernel_config
@@ -2404,3 +2406,53 @@ def test_mpam_mba_schemata(_, logger):  # pylint: disable=too-many-branches,too-
                     logger.warning(
                         "Failed to remove resctrl group %s during cleanup: %s",
                         group, e)
+
+
+@GLTCore.GLTTestAttr()
+@GLTCore.GLTPlan("standard")
+def test_mpam_duplicate_identifier_platform_ids(_, logger):
+    """Check unique MSC platform IDs only when firmware repeats identifiers.
+
+    A normal table does not exercise the duplicate-ID repair, so it is skipped.
+    """
+    nvdev = NvDev()
+    if not nvdev.is_cpu_type("vera"):
+        GLTCore.GLTTestResult.skip(
+            "This is not an NVIDIA Vera CPU; test is Vera-specific.")
+
+    table_path = "/sys/firmware/acpi/tables/MPAM"
+    try:
+        with open(table_path, "rb") as table_file:
+            table_data = table_file.read()
+    except OSError as error:
+        GLTCore.GLTTestResult.skip(
+            f"Cannot read the firmware MPAM table at {table_path}: {error}"
+        )
+
+    try:
+        nodes = mpam_utils.parse_mpam_table(table_data)
+    except ValueError as error:
+        GLTCore.GLTTestResult.fail(
+            f"Cannot parse the firmware MPAM table at {table_path}: {error}"
+        )
+
+    duplicates = mpam_utils.duplicate_identifiers(nodes)
+    if not duplicates:
+        GLTCore.GLTTestResult.skip(
+            "The firmware has no duplicate MSC identifiers; "
+            "the duplicate-ID repair is not exercised."
+        )
+
+    actual_names = sorted(
+        path.name for path in Path("/sys/bus/platform/devices").glob("mpam_msc.*")
+    )
+    mismatch = mpam_utils.duplicate_fix_mismatch(nodes, actual_names)
+    if mismatch:
+        GLTCore.GLTTestResult.fail(
+            f"Duplicate firmware identifiers {duplicates} were not handled "
+            f"correctly: {mismatch}."
+        )
+
+    logger.info(
+        "Duplicate firmware identifiers %s have unique platform IDs: %s",
+        duplicates, actual_names)
