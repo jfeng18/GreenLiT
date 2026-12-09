@@ -13,11 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the directed NVIDIA CSPMU enhancement tests."""
+"""Unit tests for the conservative NVIDIA CSPMU checks."""
 # pylint: disable=protected-access,wrong-import-position
 
 import sys
-from contextlib import ExitStack
 from pathlib import Path
 
 from tests.test_base import GLTTestBase
@@ -29,7 +28,6 @@ from modules.arm64 import glt_test_cspmu as cspmu
 
 PMU_A = "/sys/bus/event_source/devices/nvidia_pcie_pmu_0"
 PMU_B = "/sys/bus/event_source/devices/nvidia_pcie_pmu_1"
-TGT_A = "/sys/bus/event_source/devices/nvidia_pcie_tgt_pmu_0"
 
 
 class TestCspmuHelpers(GLTTestBase):
@@ -55,16 +53,9 @@ class TestCspmuHelpers(GLTTestBase):
         with self.mock.patch("builtins.open", side_effect=OSError("absent")):
             self.assertIsNone(cspmu._identifier(PMU_A))
 
-    def test_observer_reason_reports_missing_symbols(self):
-        with self.mock.patch.object(cspmu.glt_utils, "is_cli_available",
-                                    return_value=True), self.mock.patch(
-                "builtins.open", self.mock.mock_open(read_data="T some_other_symbol\n")):
-            reason = cspmu._unavailable_observer_reason([cspmu._SYM_RESET])
-        self.assertIn(cspmu._SYM_RESET, reason)
-
 
 class TestCspmuTests(GLTTestBase):
-    """PASS/FAIL/SKIP semantics of the four directed tests."""
+    """PASS/FAIL/SKIP semantics of the conservative checks."""
 
     def _devices(self, devices):
         return self.mock.patch.object(cspmu, "_devices", return_value=devices)
@@ -72,37 +63,21 @@ class TestCspmuTests(GLTTestBase):
     def _vera(self):
         return self.mock.patch.object(cspmu, "NvDev")
 
-    def _observer(self, log_text, format_text="config2:0-31"):
-        """Mock the bpftrace observer while keeping format reads truthful."""
-        stack = ExitStack()
-        stack.enter_context(self.mock.patch.object(
-            cspmu, "_start_observer", return_value=self.mock.Mock()))
-        stack.enter_context(self.mock.patch.object(cspmu, "_stop_observer"))
-        stack.enter_context(self.mock.patch.object(
-            cspmu, "_read",
-            side_effect=lambda path: format_text if path.endswith("/filter2")
-            else log_text))
-        return stack
-
-    def _perf(self, returncode=0, output=""):
-        return self.mock.patch.object(
-            cspmu, "_run_perf", return_value=(returncode, output))
-
-    def test_pmpidr_fallback_fails_on_zero_identifier(self):
+    def test_identifier_abi_fails_on_zero_identifier(self):
         with self._vera(), self._devices([PMU_A]), self.mock.patch.object(
                 cspmu, "_identifier", return_value=0):
             with self.assertRaises(GLTTestFail):
-                cspmu.test_cspmu_pmpidr_identifier_fallback(None, self.mock_logger)
+                cspmu.test_cspmu_identifier_abi(None, self.mock_logger)
 
-    def test_pmpidr_fallback_accepts_valid_identifier(self):
+    def test_identifier_abi_accepts_valid_identifier(self):
         with self._vera(), self._devices([PMU_A]), self.mock.patch.object(
                 cspmu, "_identifier", return_value=0x10300000):
-            cspmu.test_cspmu_pmpidr_identifier_fallback(None, self.mock_logger)
+            cspmu.test_cspmu_identifier_abi(None, self.mock_logger)
 
-    def test_pmpidr_fallback_skips_without_devices(self):
+    def test_identifier_abi_skips_without_devices(self):
         with self._vera(), self._devices([]):
             with self.assertRaises(GLTTestSkip):
-                cspmu.test_cspmu_pmpidr_identifier_fallback(None, self.mock_logger)
+                cspmu.test_cspmu_identifier_abi(None, self.mock_logger)
 
     def test_revision_matching_detects_template_mismatch(self):
         with self._vera(), self._devices([PMU_A, PMU_B]), self.mock.patch.object(
@@ -125,122 +100,3 @@ class TestCspmuTests(GLTTestBase):
                     cspmu, "_names", return_value=["a"]):
             with self.assertRaises(GLTTestSkip):
                 cspmu.test_cspmu_revision_template_matching(None, self.mock_logger)
-
-    def test_filter2_skips_when_observer_unavailable(self):
-        with self._vera(), self._devices([PMU_A]), self.mock.patch.object(
-                cspmu, "_unavailable_observer_reason", return_value="no bpftrace"):
-            with self.assertRaises(GLTTestSkip):
-                cspmu.test_cspmu_filter2_abi(self.mock_sd, self.mock_logger)
-
-    def test_filter2_skips_when_perf_missing(self):
-        """A missing perf is an environment gap, not a kernel defect."""
-        with self._vera(), self._devices([PMU_A]), self.mock.patch.object(
-                cspmu, "_unavailable_observer_reason", return_value=None
-        ), self.mock.patch.object(cspmu.perf_utils, "resolve_perf_command",
-                                  return_value=(None, "perf not installed")):
-            with self.assertRaises(GLTTestSkip):
-                cspmu.test_cspmu_filter2_abi(self.mock_sd, self.mock_logger)
-
-    def test_filter2_rejects_wrong_format(self):
-        with self._vera(), self._devices([PMU_A]), self.mock.patch.object(
-                cspmu, "_unavailable_observer_reason", return_value=None
-        ), self.mock.patch.object(cspmu.perf_utils, "resolve_perf_command",
-                                  return_value=("perf", None)
-        ), self.mock.patch.object(cspmu.os.path, "isfile", return_value=True
-        ), self.mock.patch("builtins.open",
-                           self.mock.mock_open(read_data="config1:0-31\n")):
-            with self.assertRaises(GLTTestFail):
-                cspmu.test_cspmu_filter2_abi(self.mock_sd, self.mock_logger)
-
-    def test_filter2_fails_when_driver_callback_not_observed(self):
-        with self._vera(), self._devices([PMU_A]), self.mock.patch.object(
-                cspmu, "_unavailable_observer_reason", return_value=None
-        ), self.mock.patch.object(cspmu.perf_utils, "resolve_perf_command",
-                                  return_value=("perf", None)
-        ), self.mock.patch.object(cspmu.os.path, "isfile", return_value=True
-        ), self.mock.patch.object(cspmu, "_names", return_value=["event"]
-        ), self._observer("PROBE_LIVE\n"), self._perf():
-            with self.assertRaises(GLTTestFail):
-                cspmu.test_cspmu_filter2_abi(self.mock_sd, self.mock_logger)
-
-    def test_filter2_passes_with_observed_callback_and_correct_argv(self):
-        with self._vera(), self._devices([PMU_A]), self.mock.patch.object(
-                cspmu, "_unavailable_observer_reason", return_value=None
-        ), self.mock.patch.object(cspmu.perf_utils, "resolve_perf_command",
-                                  return_value=("perf", None)
-        ), self.mock.patch.object(cspmu.os.path, "isfile", return_value=True
-        ), self.mock.patch.object(cspmu, "_names", return_value=["event"]
-        ), self._observer("PROBE_LIVE\nFILTER2_RET 1\n"), self._perf() as perf:
-            cspmu.test_cspmu_filter2_abi(self.mock_sd, self.mock_logger)
-        self.assertIn("filter2=1", perf.call_args[0][1])
-
-    def test_reset_skips_without_tgt_devices(self):
-        with self._vera(), self._devices([]):
-            with self.assertRaises(GLTTestSkip):
-                cspmu.test_cspmu_reset_ev_filter_lifecycle(self.mock_sd,
-                                                           self.mock_logger)
-
-    def test_reset_lifecycle_fails_on_cycle_error(self):
-        with self._vera(), self._devices([TGT_A]), self.mock.patch.object(
-                cspmu, "_unavailable_observer_reason", return_value=None
-        ), self.mock.patch.object(cspmu.perf_utils, "resolve_perf_command",
-                                  return_value=("perf", None)
-        ), self.mock.patch.object(cspmu, "_names", return_value=["rd_bytes"]
-        ), self.mock.patch.object(cspmu.glt_utils, "capture_kernel_log_checkpoint"
-        ), self._observer("ALLOC 1 RESET 1\n"), self._perf(returncode=1, output="no slot"):
-            with self.assertRaises(GLTTestFail):
-                cspmu.test_cspmu_reset_ev_filter_lifecycle(self.mock_sd,
-                                                           self.mock_logger)
-
-    def test_reset_lifecycle_rejects_not_supported_output(self):
-        """perf can print '<not supported>' and still exit 0."""
-        with self._vera(), self._devices([TGT_A]), self.mock.patch.object(
-                cspmu, "_unavailable_observer_reason", return_value=None
-        ), self.mock.patch.object(cspmu.perf_utils, "resolve_perf_command",
-                                  return_value=("perf", None)
-        ), self.mock.patch.object(cspmu, "_names", return_value=["rd_bytes"]
-        ), self.mock.patch.object(cspmu.glt_utils, "capture_kernel_log_checkpoint"
-        ), self._observer("ALLOC 1 RESET 1\n"), self._perf(output="<not supported>"):
-            with self.assertRaises(GLTTestFail):
-                cspmu.test_cspmu_reset_ev_filter_lifecycle(self.mock_sd,
-                                                           self.mock_logger)
-
-    def test_reset_lifecycle_detects_unbalanced_slots(self):
-        with self._vera(), self._devices([TGT_A]), self.mock.patch.object(
-                cspmu, "_unavailable_observer_reason", return_value=None
-        ), self.mock.patch.object(cspmu.perf_utils, "resolve_perf_command",
-                                  return_value=("perf", None)
-        ), self.mock.patch.object(cspmu, "_names", return_value=["rd_bytes"]
-        ), self.mock.patch.object(cspmu.glt_utils, "capture_kernel_log_checkpoint"
-        ), self._observer("ALLOC 5 RESET 2\n"), self._perf():
-            with self.assertRaises(GLTTestFail):
-                cspmu.test_cspmu_reset_ev_filter_lifecycle(self.mock_sd,
-                                                           self.mock_logger)
-
-    def test_reset_lifecycle_detects_driver_slot_errors(self):
-        with self._vera(), self._devices([TGT_A]), self.mock.patch.object(
-                cspmu, "_unavailable_observer_reason", return_value=None
-        ), self.mock.patch.object(cspmu.perf_utils, "resolve_perf_command",
-                                  return_value=("perf", None)
-        ), self.mock.patch.object(cspmu, "_names", return_value=["rd_bytes"]
-        ), self.mock.patch.object(cspmu.glt_utils, "capture_kernel_log_checkpoint"
-        ), self.mock.patch.object(
-            cspmu.glt_utils, "get_kernel_log",
-            return_value="Unable to find a slot for address filtering"
-        ), self._observer("ALLOC 4 RESET 4\n"), self._perf():
-            with self.assertRaises(GLTTestFail):
-                cspmu.test_cspmu_reset_ev_filter_lifecycle(self.mock_sd,
-                                                           self.mock_logger)
-
-    def test_reset_lifecycle_passes_on_clean_cycles(self):
-        with self._vera(), self._devices([TGT_A]), self.mock.patch.object(
-                cspmu, "_unavailable_observer_reason", return_value=None
-        ), self.mock.patch.object(cspmu.perf_utils, "resolve_perf_command",
-                                  return_value=("perf", None)
-        ), self.mock.patch.object(cspmu, "_names", return_value=["rd_bytes"]
-        ), self.mock.patch.object(cspmu.glt_utils, "capture_kernel_log_checkpoint"
-        ), self.mock.patch.object(cspmu.glt_utils, "get_kernel_log", return_value=""
-        ), self._observer("ALLOC 64 RESET 64\n"), self._perf() as perf:
-            cspmu.test_cspmu_reset_ev_filter_lifecycle(self.mock_sd, self.mock_logger)
-        self.assertEqual(perf.call_count, cspmu._RESET_CYCLES)
-        self.assertIn("dst_addr_en=1", perf.call_args[0][1])
