@@ -81,6 +81,12 @@ _PCI_CLASS_BRIDGE_PREFIX = "0x06"
 
 _BDF_RE = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$")
 
+# include/linux/ioport.h, as reported by the sysfs `resource` file.
+_IORESOURCE_MEM = 0x00000200
+_IORESOURCE_UNSET = 0x20000000
+_IORESOURCE_ROM_ENABLE = 0x00000001
+_PCI_ROM_RESOURCE = 6
+
 def _parse_running_kconfig():
     """Return the running kernel's config as a {CONFIG_x: value} dict.
 
@@ -170,6 +176,93 @@ def _display_device_is_safe(bdf):
     return True
 
 
+def _claimed_pci_ranges(iomem_path="/proc/iomem"):
+    """Return the {(start, end, name)} entries of the kernel resource tree.
+
+    The sysfs `resource` file does not expose a BAR's parent, but /proc/iomem
+    lists only resources that actually have one -- exactly the property
+    pci_enable_resources() requires. Returns None when the tree is unreadable
+    or address-restricted (unprivileged readers see all-zero ranges), so the
+    caller can defer the verdict instead of guessing.
+    """
+    try:
+        with open(iomem_path, "r", encoding="ascii") as fh:
+            content = fh.read()
+    except (OSError, UnicodeError):
+        return None
+    entries = set()
+    for line in content.splitlines():
+        match = re.match(r"\s*([0-9a-fA-F]+)-([0-9a-fA-F]+) : (\S+)", line)
+        if match:
+            entries.add((int(match.group(1), 16), int(match.group(2), 16),
+                         match.group(3)))
+    # An all-zero tree means the addresses were hidden, not that nothing is
+    # assigned anywhere.
+    if not any(start or end for start, end, _ in entries):
+        return None
+    return entries
+
+
+def _candidate_unusable_reason(bdf, pci_class):
+    """Why this endpoint cannot be enabled for vfio-pci, else None.
+
+    pci_enable_device() never looks at the class code, so a classless endpoint
+    whose BARs are already assigned stays eligible -- including one repaired by
+    an out-of-band fixture. The class only explains *why* the BARs are missing:
+    the PCI resource allocator skips PCI_CLASS_NOT_DEFINED devices entirely.
+
+    Only positive evidence rejects a candidate. When the resource state cannot
+    be read or parsed, return None and let the trigger produce the verdict, so
+    a probe limitation cannot silently remove coverage.
+    """
+    try:
+        classless = (int(pci_class, 16) >> 8) & 0xffff == 0
+    except ValueError:
+        classless = False
+    try:
+        with open(f"/sys/bus/pci/devices/{bdf}/resource",
+                  "r", encoding="ascii") as fh:
+            lines = fh.read().splitlines()
+    except (OSError, UnicodeError):
+        return None
+    # A truncated BAR0..ROM list is a probe failure, not evidence about the
+    # device, so it must not be turned into a rejection.
+    if len(lines) < _PCI_ROM_RESOURCE + 1:
+        return None
+    claimed = None
+    # pci_enable_device_flags() only covers BAR0..ROM and bridge windows; it
+    # deliberately skips SR-IOV VF BARs, so those must not be inspected here.
+    for bar, line in enumerate(lines[:_PCI_ROM_RESOURCE + 1]):
+        fields = line.split()
+        if len(fields) != 3:
+            return None
+        try:
+            start, end, flags = (int(field, 16) for field in fields)
+        except ValueError:
+            return None
+        if not flags & _IORESOURCE_MEM or (start == 0 and end == 0):
+            continue
+        # An unassigned ROM only blocks enabling when its enable bit is set.
+        if bar == _PCI_ROM_RESOURCE and not flags & _IORESOURCE_ROM_ENABLE:
+            continue
+        if flags & _IORESOURCE_UNSET:
+            unusable = True
+        else:
+            if claimed is None:
+                claimed = _claimed_pci_ranges()
+                if claimed is None:
+                    return None
+            unusable = (start, end, bdf) not in claimed
+        if unusable:
+            reason = (f"BAR{bar} has no claimed MMIO resource "
+                      f"(start={start:#x} end={end:#x} flags={flags:#x})")
+            if classless:
+                reason += ("; class code is PCI_CLASS_NOT_DEFINED, so the PCI "
+                           "allocator never assigns its BARs")
+            return reason
+    return None
+
+
 def _discover_candidate_bdfs(ats_bdfs, logger=None):
     """Safe vfio-pci endpoints; pciutils-detected ATS first, then by BDF.
 
@@ -206,6 +299,11 @@ def _discover_candidate_bdfs(ats_bdfs, logger=None):
         if pci_class.lower().startswith(_PCI_CLASS_BRIDGE_PREFIX):
             continue
         if _current_driver(bdf) == "vfio-pci":
+            continue
+        unusable = _candidate_unusable_reason(bdf, pci_class)
+        if unusable:
+            if logger is not None:
+                logger.info("nested_ste: rejecting %s: %s", bdf, unusable)
             continue
         candidates.append(bdf)
     candidates.sort(key=lambda b: (0 if b.lower() in ats_bdfs else 1, b))
@@ -537,7 +635,8 @@ def test_nested_ste_hitless_update(sd, logger):
         if not candidates:
             GLTCore.GLTTestResult.skip(
                 "no suitable PCI BDF found (dynamic arm-smmu-v3 discovery found no "
-                "safe-to-unbind endpoint)", func=test_func)
+                "safe-to-unbind endpoint with assigned MMIO BARs; per-device "
+                "rejection reasons are logged above)", func=test_func)
 
         # Iterate candidates (ATS-capable first): a bind/vfio-setup failure on
         # one is an environment condition, not a kernel defect, so restore it

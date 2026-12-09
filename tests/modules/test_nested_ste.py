@@ -339,6 +339,9 @@ class TestNestedSteHelpers(GLTTestBase):
         ), self.mock.patch(
             "modules.iommu.glt_test_nested_ste._current_driver",
             return_value="mlx5_core",
+        ), self.mock.patch(
+            "modules.iommu.glt_test_nested_ste._candidate_unusable_reason",
+            return_value=None,
         ):
             result = nested_ste._discover_candidate_bdfs(
                 {"0004:02:00.0"}, logger=self.mock_logger)
@@ -369,11 +372,190 @@ class TestNestedSteHelpers(GLTTestBase):
         ), self.mock.patch(
             "modules.iommu.glt_test_nested_ste._current_driver",
             return_value="mlx5_core",
+        ), self.mock.patch(
+            "modules.iommu.glt_test_nested_ste._candidate_unusable_reason",
+            return_value=None,
         ):
             result = nested_ste._discover_candidate_bdfs(
                 set(), logger=self.mock_logger)
 
         self.assertEqual(result, ["0004:01:00.0", "0004:02:00.0"])
+
+    @staticmethod
+    def _bars(bar0_start, bar0_end):
+        """Seven BAR0..ROM entries with only BAR0 populated."""
+        return (
+            f"0x{bar0_start:016x} 0x{bar0_end:016x} 0x0000000000140204\n"
+            + "0x0000000000000000 0x0000000000000000 0x0000000000000000\n" * 6
+        )
+
+    def _candidate_reason(self, resource, iomem, pci_class="0x020000",
+                          bdf="0004:01:00.0"):
+        """Run the usability probe against a fake sysfs and resource tree."""
+        def fake_open(path, *args, **kwargs):
+            data = iomem if str(path) == "/proc/iomem" else resource
+            if data is None:
+                raise OSError("unreadable")
+            return self.mock.mock_open(read_data=data)()
+
+        with self.mock.patch("builtins.open", side_effect=fake_open):
+            return nested_ste._candidate_unusable_reason(bdf, pci_class)
+
+    def test_candidate_unusable_reason_accepts_classless_with_assigned_bars(self):
+        """Class code alone must not reject: pci_enable_device() ignores it.
+
+        An endpoint repaired by an out-of-band BAR-assignment fixture has to
+        remain eligible, otherwise the fixture could never take effect.
+        """
+        bdf = "0006:01:00.0"
+        reason = self._candidate_reason(self._bars(0x1a000000, 0x1a0fffff),
+                                        f"  1a000000-1a0fffff : {bdf}\n",
+                                        "0x000000", bdf)
+        self.assertIsNone(reason)
+
+    def test_candidate_unusable_reason_explains_classless_when_bars_missing(self):
+        """Classless is reported as the *cause* once BARs are missing."""
+        reason = self._candidate_reason(self._bars(0, 0xfffff),
+                                        "1a000000-1affffff : PCI Bus 0006:00\n",
+                                        "0x000000", "0006:01:00.0")
+        self.assertIn("BAR0", reason)
+        self.assertIn("PCI_CLASS_NOT_DEFINED", reason)
+
+    def test_candidate_unusable_reason_rejects_unassigned_bar(self):
+        """A real class code does not help when a memory BAR is unassigned."""
+        reason = self._candidate_reason(self._bars(0, 0xfffff),
+                                        "1a000000-1affffff : PCI Bus 0006:00\n")
+        self.assertIn("BAR0", reason)
+
+    def test_candidate_unusable_reason_accepts_bar_at_address_zero(self):
+        """A claimed BAR may legitimately live at physical address 0.
+
+        sysfs has no parent pointer, so the resource tree -- not the address
+        value -- decides whether the BAR is assigned.
+        """
+        bdf = "0004:01:00.0"
+        self.assertIsNone(self._candidate_reason(self._bars(0, 0xfffff),
+                                                 f"  00000000-000fffff : {bdf}\n"))
+
+    def test_candidate_unusable_reason_rejects_unclaimed_nonzero_bar(self):
+        """A non-zero address without a resource-tree entry is not assigned."""
+        reason = self._candidate_reason(self._bars(0x1a000000, 0x1a0fffff),
+                                        "1a000000-1affffff : PCI Bus 0006:00\n")
+        self.assertIn("BAR0", reason)
+
+    def test_candidate_unusable_reason_rejects_unset_bar(self):
+        """IORESOURCE_UNSET alone is decisive; no resource tree is needed."""
+        resource = ("0x0000000000000000 0x00000000000fffff 0x0000000020000200\n"
+                    + "0x0000000000000000 0x0000000000000000 0x0000000000000000\n" * 6)
+        self.assertIn("BAR0", self._candidate_reason(resource, None))
+
+    def test_candidate_unusable_reason_ignores_disabled_rom(self):
+        """An unassigned ROM without the enable bit is the normal case."""
+        bdf = "0004:01:00.0"
+        resource = (
+            "0x000000001a000000 0x000000001a0fffff 0x0000000000140204\n"
+            + "0x0000000000000000 0x0000000000000000 0x0000000000000000\n" * 5
+            + "0x0000000000000000 0x000000000000ffff 0x0000000000046200\n"
+        )
+        self.assertIsNone(self._candidate_reason(resource,
+                                                 f"  1a000000-1a0fffff : {bdf}\n"))
+
+    def test_candidate_unusable_reason_rejects_enabled_unassigned_rom(self):
+        resource = (
+            "0x000000001a000000 0x000000001a0fffff 0x0000000000140204\n"
+            + "0x0000000000000000 0x0000000000000000 0x0000000000000000\n" * 5
+            + "0x0000000000000000 0x000000000000ffff 0x0000000000046201\n"
+        )
+        reason = self._candidate_reason(resource,
+                                        "  1a000000-1a0fffff : 0004:01:00.0\n")
+        self.assertIn("BAR6", reason)
+
+    def test_candidate_unusable_reason_defers_to_trigger_on_read_error(self):
+        """A probe failure must not silently delete coverage."""
+        self.assertIsNone(self._candidate_reason(None, None))
+
+    def test_candidate_unusable_reason_defers_on_malformed_or_short_file(self):
+        for name, resource in (
+                ("empty", ""),
+                ("not-hex", "not hex at all\n"),
+                ("two-fields", "0x0 0x0\n"),
+                # A single *valid* BAR0 line is still a truncated probe.
+                ("truncated-valid", self._bars(0, 0xfffff).splitlines(keepends=True)[0]),
+                ("bad-hex-full-length", "zz zz zz\n" + "0x0 0x0 0x0\n" * 6),
+                ("short-entry-full-length", "0x0 0x0 0x0\n" * 6 + "garbage\n"),
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(self._candidate_reason(resource, None))
+
+    def test_candidate_unusable_reason_defers_when_iomem_addresses_hidden(self):
+        """An all-zero /proc/iomem means addresses were hidden, not unassigned."""
+        self.assertIsNone(self._candidate_reason(
+            self._bars(0x1a000000, 0x1a0fffff),
+            "  00000000-00000000 : 0004:01:00.0\n"))
+
+    def test_candidate_unusable_reason_ignores_unassigned_vf_bars(self):
+        """pci_enable_device_flags() explicitly skips SR-IOV VF BARs.
+
+        See "only skip sriov related" in drivers/pci/pci.c: a PF whose VF BARs
+        are unassigned is still perfectly usable, so they must not be inspected.
+        """
+        bdf = "0004:01:00.0"
+        resource = (
+            "0x000000001a000000 0x000000001a0fffff 0x0000000000140204\n"
+            + "0x0000000000000000 0x0000000000000000 0x0000000000000000\n" * 5
+            + "0x0000000000000000 0x000000000000ffff 0x0000000000046200\n"
+            + "0x0000000000000000 0x0000000000ffffff 0x0000000000140204\n" * 3
+        )
+        self.assertIsNone(self._candidate_reason(resource,
+                                                 f"  1a000000-1a0fffff : {bdf}\n"))
+
+    def test_discover_candidate_bdfs_classless_depends_on_bar_state(self):
+        """Vera A1Z: classless endpoints are skipped only while BARs are missing."""
+        unassigned = (
+            "0x0000000000000000 0x00000000000fffff 0x0000000000140204\n"
+            + "0x0000000000000000 0x0000000000000000 0x0000000000000000\n" * 6
+        )
+        assigned = (
+            "0x000000001a000000 0x000000001a0fffff 0x0000000000140204\n"
+            + "0x0000000000000000 0x0000000000000000 0x0000000000000000\n" * 6
+        )
+        paths = ["/sys/bus/pci/devices/0006:01:00.0"]
+        for name, resource, iomem, expected in (
+                ("unassigned", unassigned,
+                 "1a000000-1affffff : PCI Bus 0006:00\n", []),
+                ("assigned-by-fixture", assigned,
+                 "  1a000000-1a0fffff : 0006:01:00.0\n", ["0006:01:00.0"])):
+            with self.subTest(name=name), self.mock.patch(
+                "modules.iommu.glt_test_nested_ste.pci_utils.unsafe_pci_bdfs",
+                return_value=set(),
+            ), self.mock.patch(
+                "modules.iommu.glt_test_nested_ste.glob.glob",
+                return_value=paths,
+            ), self.mock.patch(
+                "modules.iommu.glt_test_nested_ste.os.path.islink",
+                return_value=True,
+            ), self.mock.patch(
+                "modules.iommu.glt_test_nested_ste._is_arm_smmu_v3_backed",
+                return_value=True,
+            ), self.mock.patch(
+                "modules.iommu.glt_test_nested_ste.pci_utils.get_pci_class",
+                return_value="0x000000",
+            ), self.mock.patch(
+                "modules.iommu.glt_test_nested_ste._current_driver",
+                return_value=None,
+            ), self.mock.patch(
+                "builtins.open",
+                side_effect=lambda path, *a, **kw: self.mock.mock_open(
+                    read_data=(iomem if str(path) == "/proc/iomem" else resource))(),
+            ):
+                self.mock_logger.reset_mock()
+                result = nested_ste._discover_candidate_bdfs(
+                    {"0006:01:00.0"}, logger=self.mock_logger)
+
+            self.assertEqual(result, expected)
+            if not expected:
+                logged = [str(c) for c in self.mock_logger.info.call_args_list]
+                self.assertTrue(any("PCI_CLASS_NOT_DEFINED" in e for e in logged))
 
     def test_nested_ste_test_skips_on_missing_bpftrace(self):
         """Decorated test records SKIP when bpftrace tooling is missing."""
