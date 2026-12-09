@@ -3,6 +3,7 @@
 
 import errno
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -94,6 +95,44 @@ class TestNmiHelpers(unittest.TestCase):
         self.assertEqual(nmi._trigger_duration_ms(1, 4000), 4000)
         with self.assertRaises(ValueError):
             nmi._trigger_duration_ms(10, 1000)
+
+    def test_spin_helper_stays_busy_without_low_power_delay(self):
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "src/modules/arm64/vera_nmi_watchdog/vera_nmi_watchdog.c"
+        ).read_text(encoding="utf-8")
+        code = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.DOTALL)
+        helper = code[
+            code.index("static int glt_nmi_spin_thread"):
+            code.index("static long glt_nmi_ioctl")
+        ]
+
+        self.assertNotIn("linux/delay.h", code)
+        self.assertNotIn("GLT_NMI_SLICE_MS", code)
+        for forbidden in ("mdelay(", "msleep(", "udelay(", "wfe", "wfi",
+                          "wfet", "wfit", "cpu_relax("):
+            self.assertNotIn(forbidden, helper)
+        self.assertRegex(
+            helper,
+            r"deadline\s*=\s*ktime_get_mono_fast_ns\(\)\s*\+\s*"
+            r"\(u64\)trigger->duration_ms\s*\*\s*NSEC_PER_MSEC",
+        )
+        self.assertRegex(
+            helper,
+            r"while\s*\(\s*ktime_get_mono_fast_ns\(\)\s*<\s*deadline\s*&&\s*"
+            r"!kthread_should_stop\(\)\s*\)\s*\{\s*isb\(\);\s*\}",
+        )
+        self.assertEqual(helper.count("local_irq_save(flags);"), 1)
+        self.assertEqual(helper.count("local_irq_restore(flags);"), 1)
+        self.assertEqual(len(re.findall(r"\bwhile\s*\(", helper)), 1)
+        self.assertNotRegex(helper, r"\b(for|do|goto)\b")
+        save = helper.index("local_irq_save(flags);")
+        deadline = helper.index("deadline =")
+        loop = helper.index("while (")
+        restore = helper.index("local_irq_restore(flags);")
+        self.assertLess(save, deadline)
+        self.assertLess(deadline, loop)
+        self.assertLess(loop, restore)
 
 
 class TestNmiRuntime(GLTTestBase):

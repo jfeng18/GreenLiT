@@ -1,21 +1,21 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include <linux/module.h>
-#include <linux/miscdevice.h>
-#include <linux/fs.h>
-#include <linux/kthread.h>
 #include <linux/completion.h>
-#include <linux/delay.h>
-#include <linux/smp.h>
 #include <linux/cpu.h>
-#include <linux/mutex.h>
-#include <linux/uaccess.h>
+#include <linux/fs.h>
 #include <linux/jiffies.h>
+#include <linux/kthread.h>
+#include <linux/ktime.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/smp.h>
+#include <linux/uaccess.h>
+#include <asm/barrier.h>
 
 #define GLT_NMI_IOCTL_TRIGGER _IOW('G', 0x70, struct glt_nmi_trigger)
 #define GLT_NMI_MAX_IRQOFF_MS 25000
-#define GLT_NMI_SLICE_MS 10
 
 struct glt_nmi_trigger {
 	__u32 cpu;
@@ -32,15 +32,20 @@ static int glt_nmi_spin_thread(void *data)
 {
 	struct glt_nmi_trigger *trigger = data;
 	unsigned long flags;
-	u32 elapsed = 0;
+	u64 deadline;
 
 	pr_info("glt_nmi_watchdog: start cpu=%u duration_ms=%u\n",
 		trigger->cpu, trigger->duration_ms);
 	local_irq_save(flags);
-	while (elapsed < trigger->duration_ms && !kthread_should_stop()) {
-		mdelay(GLT_NMI_SLICE_MS);
-		elapsed += GLT_NMI_SLICE_MS;
+	deadline = ktime_get_mono_fast_ns() +
+		   (u64)trigger->duration_ms * NSEC_PER_MSEC;
+
+	/* mdelay() enters WFE/WFET on arm64, which stops the PMU cycle event. */
+	while (ktime_get_mono_fast_ns() < deadline &&
+	       !kthread_should_stop()) {
+		isb();
 	}
+
 	local_irq_restore(flags);
 	pr_info("glt_nmi_watchdog: end cpu=%u\n", trigger->cpu);
 	complete(&glt_nmi_done);
