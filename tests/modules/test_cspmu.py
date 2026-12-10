@@ -16,6 +16,7 @@
 """Unit tests for the conservative NVIDIA CSPMU checks."""
 # pylint: disable=protected-access,wrong-import-position
 
+import os
 import sys
 from pathlib import Path
 
@@ -52,6 +53,24 @@ class TestCspmuHelpers(GLTTestBase):
     def test_identifier_missing_file_is_none(self):
         with self.mock.patch("builtins.open", side_effect=OSError("absent")):
             self.assertIsNone(cspmu._identifier(PMU_A))
+
+    def test_devices_excludes_other_nvidia_pmu_drivers(self):
+        """Only the CSPMU driver's name prefixes are selected.
+
+        Observed on Vera A1Z: cmem_latency / nvdlink / nvlink_c2c PMUs belong to
+        other drivers and carry an ACPI string (NVDA2021...) in `identifier`.
+        Including them would make a healthy system FAIL.
+        """
+        base = "/sys/bus/event_source/devices/"
+        paths = [base + name for name in (
+            "nvidia_cmem_latency_pmu_0", "nvidia_nvdlink_pmu_0",
+            "nvidia_nvlink_c2c_pmu_0", "nvidia_pcie_pmu_0_rc_0",
+            "nvidia_pcie_tgt_pmu_0_rc_0", "nvidia_ucf_pmu_0")]
+        with self.mock.patch.object(cspmu.glob, "glob", return_value=paths):
+            selected = [os.path.basename(p) for p in cspmu._devices()]
+        self.assertEqual(selected, ["nvidia_pcie_pmu_0_rc_0",
+                                    "nvidia_pcie_tgt_pmu_0_rc_0",
+                                    "nvidia_ucf_pmu_0"])
 
 
 class TestCspmuTests(GLTTestBase):

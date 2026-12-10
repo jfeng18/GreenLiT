@@ -39,7 +39,13 @@ import re
 from common import glt_core as GLTCore
 from common.nv_device import NvDev
 
-_EVENT_SOURCE_GLOB = "/sys/bus/event_source/devices/nvidia_*_pmu*"
+_EVENT_SOURCE_GLOB = "/sys/bus/event_source/devices/*"
+# Only these prefixes are created by the NVIDIA CSPMU driver
+# (drivers/perf/arm_cspmu/nvidia_cspmu.c: nvidia_pcie_pmu_%u,
+# nvidia_pcie_pmu_%u_rc_%u, nvidia_pcie_tgt_pmu_%u_rc_%u, nvidia_ucf_pmu_%u).
+# Other nvidia_*_pmu devices belong to different drivers and expose an ACPI
+# string such as NVDA2021 in `identifier` instead of a PMIIDR value.
+_CSPMU_PREFIXES = ("nvidia_pcie_pmu", "nvidia_pcie_tgt_pmu", "nvidia_ucf_pmu")
 # The driver prints the identifier with "%x", i.e. without a 0x prefix.
 _IDENTIFIER_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]+$")
 _PMIIDR_REVISION_SHIFT = 12
@@ -48,7 +54,9 @@ _PMIIDR_PRODUCT_MASK = 0xfff00000
 
 
 def _devices():
-    return sorted(glob.glob(_EVENT_SOURCE_GLOB))
+    """Only devices created by the CSPMU driver, never other NVIDIA PMUs."""
+    return sorted(path for path in glob.glob(_EVENT_SOURCE_GLOB)
+                  if os.path.basename(path).startswith(_CSPMU_PREFIXES))
 
 
 def _read(path):
@@ -85,7 +93,8 @@ def _skip_reason_no_device():
     if not NvDev().is_cpu_type("vera"):
         return "not a Vera CPU; NVIDIA CSPMU enhancements are not applicable"
     if not _devices():
-        return "no nvidia_*_pmu event sources registered; CSPMU not probed"
+        return "no CSPMU event sources (nvidia_pcie_pmu/pcie_tgt_pmu/ucf_pmu) " \
+               "registered; CSPMU not probed"
     return None
 
 
