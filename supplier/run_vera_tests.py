@@ -30,6 +30,8 @@ NATIVE_STANDARD = (
     "arm64:test_copy_mc_memcpy_kunit",
     "arm64:test_nvidia_olympus_1027_erratum",
     "arm64:test_nvidia_perf_events",
+    "arm64:test_olympus_pmccntr_64bit_user_read",
+    "arm64:test_olympus_pmccntr_el0_direct_read",
     "arm64:test_olympus_pmccntr_wfi_handling",
     "arm64:test_perf_arm_spe_olympus_data_source",
     "arm64:test_pmccntr_smt_handling",

@@ -68,6 +68,8 @@ if not result["modules"]["modules"]:
         "acpi/tegra_smccc_chipid_probe/tegra_smccc_chipid_probe.c",
         "arm64/bbml2_capability/Makefile",
         "arm64/bbml2_capability/bbml2_capability_probe.c",
+        "arm64/olympus_pmccntr_probe/Makefile",
+        "arm64/olympus_pmccntr_probe/olympus_pmccntr_probe.c",
         "arm64/vera_nmi_perf_probe/Makefile",
         "arm64/vera_nmi_perf_probe/vera_nmi_perf_probe.c",
         "arm64/vera_nmi_watchdog/Makefile",
