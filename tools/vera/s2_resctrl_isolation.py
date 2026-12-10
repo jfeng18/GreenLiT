@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
 """S2 multi-group resctrl concurrency: monitoring attribution and lifecycle.
 
-This is the second layer of S2. The three-probe soak proves that independent
-observation channels survive running concurrently; this script proves that
-concurrent resctrl groups behave sanely while they come and go:
+Proves that concurrent resctrl groups behave sanely while they come and go:
 
 * groups can be created and removed repeatedly, with nothing left behind;
 * a group running a memory workload shows a clearly higher L3 occupancy than
   an idle group in the same window (attribution, not a performance SLA);
 * no new BUG/WARNING/timeout records appear in the kernel log.
 
-It does NOT verify bandwidth/cache allocation guarantees, and it must not run
-while another test is using resctrl. Groups and worker processes are always
+Method verified on the Vera DUT (2026-12-10, diag-group-occupancy.txt):
+the busy group gets an explicit L3 schemata write (the current values are
+written back unchanged), the workload is numactl-bound to the first NUMA node
+with CPUs and runs stress-ng --vm-keep, and occupancy is sampled once per
+second, summed over all mon_L3_* domains. Without these, readings can stay at
+zero even though the workload is running.
+
+This does NOT verify bandwidth/cache allocation guarantees, and it must not
+run while another test is using resctrl. Groups and workers are always
 cleaned up, including on failure.
 """
 
 import argparse
+import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -29,37 +36,67 @@ from s1_soak import journal_cursor, new_kernel_errors
 _GROUPS = ("s2_busy", "s2_idle")
 
 
-def find_mon_domain(root):
-    """Return the first mon_L3_* domain name, or None."""
-    mon_data = Path(root) / "mon_data"
-    if not mon_data.is_dir():
-        return None
-    domains = sorted(p.name for p in mon_data.iterdir()
-                     if p.name.startswith("mon_L3_"))
-    return domains[0] if domains else None
+def first_cpu_node(node_glob="/sys/devices/system/node/node*/cpulist"):
+    """First NUMA node that actually owns CPUs (same choice as GreenLiT)."""
+    for path in sorted(glob.glob(node_glob)):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                if fh.read().strip():
+                    return int(path.split("node")[-1].split("/")[0])
+        except OSError:
+            continue
+    return None
 
 
-def occupancy_path(root, group, domain):
-    return Path(root) / group / "mon_data" / domain / "llc_occupancy"
+def l3_schemata_line(root, group):
+    """Return the L3 line of a group's schemata; lines may be indented."""
+    with open(Path(root) / group / "schemata", encoding="utf-8") as fh:
+        for line in fh.read().splitlines():
+            if line.strip().startswith("L3:"):
+                return line.strip()
+    return None
 
 
-def read_occupancy(root, group, domain):
-    with open(occupancy_path(root, group, domain), encoding="utf-8") as fh:
-        return int(fh.read().strip())
+def echo_l3_schemata(root, group):
+    """Write the current L3 schemata values back unchanged.
+
+    An explicit write is part of the verified method for observing non-zero
+    group occupancy on Vera; writing the existing values changes nothing
+    about the allocation itself.
+    """
+    line = l3_schemata_line(root, group)
+    if line is None:
+        raise RuntimeError(f"{group}: no L3 line in schemata")
+    with open(Path(root) / group / "schemata", "w", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+    if l3_schemata_line(root, group) != line:
+        raise RuntimeError(f"{group}: schemata readback differs")
 
 
 def create_group(root, name):
     path = Path(root) / name
     path.mkdir()
     if not (path / "mon_data").is_dir():
-        raise RuntimeError(f"{name}: no mon_data after creation; "
-                           "monitoring may be unavailable for this group")
+        raise RuntimeError(f"{name}: no mon_data after creation")
 
 
 def remove_group(root, name):
     path = Path(root) / name
     if path.exists():
         path.rmdir()
+
+
+def read_occupancy_sum(root, group):
+    """Sum llc_occupancy over all mon_L3_* domains of the group."""
+    files = glob.glob(str(Path(root) / group / "mon_data"
+                           / "mon_L3_*" / "llc_occupancy"))
+    if not files:
+        raise RuntimeError(f"{group}: no llc_occupancy files")
+    total = 0
+    for path in files:
+        with open(path, encoding="utf-8") as fh:
+            total += int(fh.read().strip())
+    return total
 
 
 def attribution_verdict(busy_samples, idle_samples):
@@ -75,25 +112,25 @@ def attribution_verdict(busy_samples, idle_samples):
     return True, f"busy peak {busy_peak} > idle peak {idle_peak}"
 
 
-def sample_window(root, domain, seconds, now=time.monotonic,
-                  sleeper=time.sleep, interval=1.0):
+def sample_window(root, seconds, now=time.monotonic, sleeper=time.sleep,
+                  interval=1.0):
     """Sample both groups once per interval; raises on any read error."""
     samples = {name: [] for name in _GROUPS}
     start = now()
     while now() - start < seconds:
         for name in _GROUPS:
-            samples[name].append(read_occupancy(root, name, domain))
+            samples[name].append(read_occupancy_sum(root, name))
         sleeper(interval)
     return samples
 
 
-def run_worker(mb):
-    """Memory-traffic loop executed in a child process via --worker."""
-    buf = bytearray(mb * 1024 * 1024)
-    step = 64
-    while True:
-        for i in range(0, len(buf), step):
-            buf[i] = (buf[i] + 1) & 0xFF
+def busy_command(root, name, node, seconds):
+    """numactl-bound stress-ng that joins its group before exec'ing."""
+    tasks = Path(root) / name / "tasks"
+    return ["numactl", f"--cpunodebind={node}", f"--membind={node}",
+            "sh", "-c",
+            f"echo $$ > {tasks}; exec stress-ng --vm 4 --vm-bytes 256M "
+            f"--vm-keep --timeout {int(seconds) + 30}s"]
 
 
 def main(argv=None):
@@ -103,24 +140,20 @@ def main(argv=None):
                         help="sampling window per round")
     parser.add_argument("--rounds", type=int, default=3,
                         help="create/sample/remove cycles (leak check)")
-    parser.add_argument("--mb", type=int, default=64,
-                        help="busy worker buffer size in MiB")
     parser.add_argument("--out", required=True, help="evidence directory")
-    parser.add_argument("--worker", type=int, metavar="MB",
-                        help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
-    if args.worker is not None:
-        run_worker(args.worker)
-        return 0
-
+    for cli in ("numactl", "stress-ng"):
+        if shutil.which(cli) is None:
+            print(f"FAIL: '{cli}' CLI not available")
+            return 2
     if not (Path(args.root) / "info").is_dir():
         print(f"FAIL: {args.root} is not a mounted resctrl filesystem; "
               "mount -t resctrl resctrl /sys/fs/resctrl first")
         return 2
-    domain = find_mon_domain(args.root)
-    if domain is None:
-        print(f"FAIL: no mon_L3_* domain under {args.root}/mon_data")
+    node = first_cpu_node()
+    if node is None:
+        print("FAIL: no NUMA node with CPUs found")
         return 2
 
     cursor = journal_cursor()
@@ -129,7 +162,7 @@ def main(argv=None):
         return 2
     os.makedirs(args.out, exist_ok=True)
 
-    results = {"rounds": [], "domain": domain}
+    results = {"rounds": [], "node": node}
     failed = False
     try:
         for round_no in range(1, args.rounds + 1):
@@ -137,18 +170,16 @@ def main(argv=None):
             try:
                 for name in _GROUPS:
                     create_group(args.root, name)
-                busy = subprocess.Popen(
-                    [sys.executable, os.path.abspath(__file__),
-                     "--worker", str(args.mb)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    echo_l3_schemata(args.root, name)
+                workers.append(subprocess.Popen(
+                    busy_command(args.root, "s2_busy", node, args.seconds),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
                 idle = subprocess.Popen(["sleep", str(args.seconds + 60)])
-                workers = [busy, idle]
-                for name, proc in zip(_GROUPS, workers):
-                    with open(Path(args.root) / name / "tasks", "w",
-                              encoding="utf-8") as fh:
-                        fh.write(str(proc.pid))
-                time.sleep(1)  # let the busy worker fault in its buffer
-                samples = sample_window(args.root, domain, args.seconds)
+                workers.append(idle)
+                with open(Path(args.root) / "s2_idle" / "tasks", "w",
+                          encoding="utf-8") as fh:
+                    fh.write(str(idle.pid))
+                samples = sample_window(args.root, args.seconds)
             finally:
                 for proc in workers:
                     proc.terminate()

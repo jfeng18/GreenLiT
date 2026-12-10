@@ -13,24 +13,48 @@ s2 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(s2)
 
 
-def make_group(root, name, domain="mon_L3_01", value="0"):
-    path = Path(root) / name / "mon_data" / domain
-    path.mkdir(parents=True)
-    (path / "llc_occupancy").write_text(value + "\n")
+def make_group(root, name, domains=("mon_L3_01", "mon_L3_02"), value="0"):
+    for domain in domains:
+        path = Path(root) / name / "mon_data" / domain
+        path.mkdir(parents=True)
+        (path / "llc_occupancy").write_text(value + "\n")
 
 
-def test_find_mon_domain(tmp_path):
-    assert s2.find_mon_domain(tmp_path) is None
-    (tmp_path / "mon_data").mkdir()
-    assert s2.find_mon_domain(tmp_path) is None
-    (tmp_path / "mon_data" / "mon_L3_02").mkdir()
-    (tmp_path / "mon_data" / "mon_L3_01").mkdir()
-    assert s2.find_mon_domain(tmp_path) == "mon_L3_01"
+def test_first_cpu_node(tmp_path):
+    for node, cpus in ((0, ""), (1, "88-175"), (2, "")):
+        path = tmp_path / f"node{node}"
+        path.mkdir()
+        (path / "cpulist").write_text(cpus + "\n")
+    assert s2.first_cpu_node(str(tmp_path / "node*" / "cpulist")) == 1
+    assert s2.first_cpu_node(str(tmp_path / "missing*" / "cpulist")) is None
 
 
-def test_read_occupancy(tmp_path):
-    make_group(tmp_path, "s2_busy", value="4096")
-    assert s2.read_occupancy(tmp_path, "s2_busy", "mon_L3_01") == 4096
+def test_l3_schemata_line_tolerates_indent(tmp_path):
+    group = tmp_path / "s2_busy"
+    group.mkdir()
+    # Real resctrl schemata lines are indented; '^L3:' anchoring misses them.
+    (group / "schemata").write_text("    L3:1=ffff;2=ffff\n    MB:0=100\n")
+    assert s2.l3_schemata_line(tmp_path, "s2_busy") == "L3:1=ffff;2=ffff"
+    (group / "schemata").write_text("    MB:0=100\n")
+    assert s2.l3_schemata_line(tmp_path, "s2_busy") is None
+
+
+def test_echo_l3_schemata_writes_back_unchanged(tmp_path):
+    group = tmp_path / "s2_busy"
+    group.mkdir()
+    (group / "schemata").write_text("    L3:1=ffff;2=ffff\n")
+    s2.echo_l3_schemata(tmp_path, "s2_busy")
+    assert (group / "schemata").read_text() == "L3:1=ffff;2=ffff\n"
+    (group / "schemata").write_text("    MB:0=100\n")
+    with pytest.raises(RuntimeError):
+        s2.echo_l3_schemata(tmp_path, "s2_busy")
+
+
+def test_read_occupancy_sum_all_domains(tmp_path):
+    make_group(tmp_path, "s2_busy", value="100")
+    assert s2.read_occupancy_sum(tmp_path, "s2_busy") == 200
+    with pytest.raises(RuntimeError):
+        s2.read_occupancy_sum(tmp_path, "absent")
 
 
 def test_attribution_verdict():
@@ -65,16 +89,22 @@ def test_sample_window_collects_both_groups(tmp_path):
     def sleep(seconds):
         clock["t"] += seconds
 
-    samples = s2.sample_window(tmp_path, "mon_L3_01", 3.0,
-                               now=now, sleeper=sleep)
-    assert samples["s2_busy"] == [100, 100, 100]
-    assert samples["s2_idle"] == [2, 2, 2]
+    samples = s2.sample_window(tmp_path, 3.0, now=now, sleeper=sleep)
+    assert samples["s2_busy"] == [200, 200, 200]
+    assert samples["s2_idle"] == [4, 4, 4]
 
 
 def test_sample_window_propagates_read_errors(tmp_path):
     make_group(tmp_path, "s2_busy", value="100")
     clock = {"t": 0.0}
-    with pytest.raises(OSError):
-        s2.sample_window(tmp_path, "mon_L3_01", 3.0,
-                         now=lambda: clock["t"],
+    with pytest.raises(RuntimeError):
+        s2.sample_window(tmp_path, 3.0, now=lambda: clock["t"],
                          sleeper=lambda s: clock.update(t=clock["t"] + s))
+
+
+def test_busy_command_matches_verified_method():
+    cmd = s2.busy_command("/sys/fs/resctrl", "s2_busy", 0, 60.0)
+    assert cmd[:3] == ["numactl", "--cpunodebind=0", "--membind=0"]
+    shell = cmd[-1]
+    assert "echo $$ > /sys/fs/resctrl/s2_busy/tasks" in shell
+    assert "--vm-keep" in shell and "--timeout 90s" in shell
