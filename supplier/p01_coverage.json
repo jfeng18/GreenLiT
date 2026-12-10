@@ -151,7 +151,12 @@
       "module": "NVSMT PMU 适配",
       "priority": "P0",
       "coverage": "complete",
-      "tests": ["arm64:test_pmccntr_smt_handling"]
+      "tests": [
+        "arm64:test_pmccntr_smt_handling",
+        "arm64:test_olympus_pmccntr_wfi_handling",
+        "arm64:test_olympus_pmccntr_64bit_user_read",
+        "arm64:test_olympus_pmccntr_el0_direct_read"
+      ]
     },
     {
       "id": "2.1.6.copy-mc",

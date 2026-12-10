@@ -1,6 +1,8 @@
 """Unit tests for NVIDIA Olympus PMCCNTR_EL0 coverage."""
 # pylint: disable=duplicate-code,protected-access,too-many-public-methods
 
+import errno
+import json
 import subprocess
 import sys
 import tempfile
@@ -488,6 +490,487 @@ class TestOlympusPmccntrRuntime(GLTTestBase):
         self.assertIn("unexpected direction", reason)
         self.assertIn("inconclusive", reason)
         self.assertNotIn(olympus_pmccntr.FIX_COMMIT, reason)
+
+
+class TestOlympusUserReadValidation(GLTTestBase):
+    """Verify native observation parsing and patch-specific result decisions."""
+
+    @staticmethod
+    def _counter(prefix="", open_errno=0, index=1, width=32, delta=100):
+        result = {f"{prefix}open_errno": open_errno}
+        if not open_errno:
+            result.update(
+                {
+                    f"{prefix}before_index": index,
+                    f"{prefix}index": index,
+                    f"{prefix}before_width": width,
+                    f"{prefix}width": width,
+                    f"{prefix}before_offset": 0,
+                    f"{prefix}offset": 0,
+                    f"{prefix}before_enabled": 100,
+                    f"{prefix}enabled": 100,
+                    f"{prefix}before_running": 100,
+                    f"{prefix}running": 100,
+                    f"{prefix}delta": delta,
+                }
+            )
+        return result
+
+    @staticmethod
+    def _long_observation(probe_errno=0, target_errno=0):
+        result = {"mode": "long64"}
+        result.update(
+            TestOlympusUserReadValidation._counter(
+                "probe_", probe_errno, width=64, delta=200
+            )
+        )
+        result.update(
+            TestOlympusUserReadValidation._counter(
+                "target_", target_errno, width=64, delta=300
+            )
+        )
+        if not target_errno:
+            result["target_pmccntr_sigill"] = True
+        return result
+
+    def test_el0_accepts_general_counter_and_pmccntr_sigill(self):
+        observation = {"mode": "el0", "pmccntr_sigill": True}
+        observation.update(self._counter())
+
+        summary = olympus_pmccntr._validate_el0_direct_read(observation)
+
+        self.assertIn("index=1 width=32 delta=100", summary)
+        self.assertIn("SIGILL", summary)
+
+    def test_el0_rejects_missing_patch_and_invalid_reads(self):
+        cases = (
+            ({"index": olympus_pmccntr.USER_READ_PMCCNTR_INDEX}, "PMCCNTR"),
+            ({"width": 64}, "expected 32"),
+            ({"delta": 0}, "did not advance"),
+            ({"open_errno": errno.EACCES}, "EACCES"),
+        )
+        for changes, message in cases:
+            with self.subTest(changes=changes):
+                observation = {"pmccntr_sigill": True}
+                observation.update(self._counter(**changes))
+                with self.assertRaisesRegex(ValueError, message):
+                    olympus_pmccntr._validate_el0_direct_read(observation)
+
+        observation = self._counter()
+        observation["pmccntr_sigill"] = False
+        with self.assertRaisesRegex(ValueError, "remained readable"):
+            olympus_pmccntr._validate_el0_direct_read(observation)
+
+    def test_64bit_accepts_both_native_long_branches(self):
+        native_summary = olympus_pmccntr._validate_64bit_user_read(
+            self._long_observation()
+        )
+        self.assertIn("native-long 64-bit user-read passed", native_summary)
+
+        no_native = self._long_observation(
+            probe_errno=errno.EOPNOTSUPP,
+            target_errno=errno.EOPNOTSUPP,
+        )
+        no_native_summary = olympus_pmccntr._validate_64bit_user_read(no_native)
+        self.assertIn("both", no_native_summary)
+        self.assertIn("EOPNOTSUPP", no_native_summary)
+
+    def test_64bit_rejects_acceptance_without_native_long(self):
+        observation = self._long_observation(
+            probe_errno=errno.EOPNOTSUPP,
+            target_errno=0,
+        )
+
+        with self.assertRaisesRegex(ValueError, olympus_pmccntr.FIX_COMMIT):
+            olympus_pmccntr._validate_64bit_user_read(observation)
+
+    def test_64bit_rejects_native_long_with_readable_pmccntr(self):
+        observation = self._long_observation()
+        observation["target_pmccntr_sigill"] = False
+
+        with self.assertRaisesRegex(ValueError, olympus_pmccntr.FIX_COMMIT):
+            olympus_pmccntr._validate_64bit_user_read(observation)
+
+    def test_64bit_resource_contention_is_inconclusive(self):
+        for probe_errno, target_errno in (
+            (errno.EAGAIN, errno.EOPNOTSUPP),
+            (0, errno.EBUSY),
+        ):
+            with self.subTest(probe=probe_errno, target=target_errno):
+                with self.assertRaises(olympus_pmccntr.UserReadInconclusive):
+                    olympus_pmccntr._validate_64bit_user_read(
+                        self._long_observation(probe_errno, target_errno)
+                    )
+
+    def test_64bit_rejects_unexpected_errors(self):
+        cases = (
+            (errno.EINVAL, errno.EOPNOTSUPP, "native-long instructions probe"),
+            (0, errno.EOPNOTSUPP, "target event open failed"),
+            (errno.EOPNOTSUPP, errno.EINVAL, "unexpected EINVAL"),
+        )
+        for probe_errno, target_errno, message in cases:
+            with self.subTest(probe=probe_errno, target=target_errno):
+                with self.assertRaisesRegex(ValueError, message):
+                    olympus_pmccntr._validate_64bit_user_read(
+                        self._long_observation(probe_errno, target_errno)
+                    )
+
+    def test_64bit_rejects_invalid_probe_or_target_reads(self):
+        for prefix in ("probe_", "target_"):
+            with self.subTest(prefix=prefix):
+                observation = self._long_observation()
+                observation[f"{prefix}index"] = olympus_pmccntr.USER_READ_PMCCNTR_INDEX
+                with self.assertRaisesRegex(ValueError, "PMCCNTR"):
+                    olympus_pmccntr._validate_64bit_user_read(observation)
+
+    def test_counter_rotation_is_inconclusive_but_any_pmccntr_fails(self):
+        observation = {"pmccntr_sigill": True}
+        observation.update(self._counter())
+        observation["index"] = 2
+        with self.assertRaises(olympus_pmccntr.UserReadInconclusive):
+            olympus_pmccntr._validate_el0_direct_read(observation)
+
+        observation = {"pmccntr_sigill": True}
+        observation.update(self._counter(index=1))
+        observation["before_index"] = olympus_pmccntr.USER_READ_PMCCNTR_INDEX
+        with self.assertRaisesRegex(ValueError, "PMCCNTR"):
+            olympus_pmccntr._validate_el0_direct_read(observation)
+
+        observation = {"pmccntr_sigill": True}
+        observation.update(self._counter())
+        observation["running"] = 0
+        with self.assertRaises(olympus_pmccntr.UserReadInconclusive):
+            olympus_pmccntr._validate_el0_direct_read(observation)
+
+    def test_observation_fields_reject_missing_boolean_and_negative_values(self):
+        for value in (None, True, -1):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "field index is invalid"):
+                    olympus_pmccntr._required_nonnegative_int({"index": value}, "index")
+
+
+class TestOlympusUserReadProbe(GLTTestBase):
+    """Verify native probe build, parsing, sysctl restoration, and cleanup."""
+
+    def test_execute_builds_requested_mode_and_removes_binary(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            scheduler = self.mock.Mock(log_dir=temp_dir)
+            probe_path = Path(temp_dir) / "olympus-pmccntr-el0.probe"
+            observation = {"mode": "el0"}
+
+            def complete_build(command, *_args, **_kwargs):
+                probe_path.write_text("binary", encoding="ascii")
+                probe_path.chmod(0o755)
+                return subprocess.CompletedProcess(command, 0, stdout="built")
+
+            with self.mock.patch.object(
+                olympus_pmccntr, "USER_READ_PROBE_REQUIRED_FILES", ()
+            ), self.mock.patch.object(
+                olympus_pmccntr.glt_utils, "is_cli_available", return_value=True
+            ), self.mock.patch.object(
+                olympus_pmccntr.glt_utils, "run_command", side_effect=complete_build
+            ) as mock_build, self.mock.patch.object(
+                olympus_pmccntr.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    ["probe", "el0"],
+                    0,
+                    stdout=json.dumps(observation),
+                    stderr="",
+                ),
+            ) as mock_run:
+                result, reason = olympus_pmccntr._execute_user_read_probe(
+                    scheduler, "el0", self.mock_logger
+                )
+
+            self.assertEqual(reason, "")
+            self.assertEqual(json.loads(result.stdout), observation)
+            self.assertFalse(probe_path.exists())
+            self.assertEqual(
+                mock_build.call_args.args[0],
+                [
+                    "make",
+                    "-C",
+                    str(olympus_pmccntr.USER_READ_PROBE_SOURCE_DIR),
+                    f"OUTPUT={probe_path}",
+                ],
+            )
+            self.assertEqual(mock_run.call_args.args[0], [str(probe_path), "el0"])
+            self.assertEqual(
+                mock_run.call_args.kwargs["timeout"],
+                olympus_pmccntr.USER_READ_RUN_TIMEOUT_SECONDS,
+            )
+
+    def test_execute_reports_build_timeout_and_execution_failures(self):
+        scheduler = self.mock.Mock(log_dir="/session")
+        with self.mock.patch.object(
+            olympus_pmccntr, "USER_READ_PROBE_REQUIRED_FILES", ()
+        ), self.mock.patch.object(
+            olympus_pmccntr.glt_utils, "is_cli_available", return_value=True
+        ), self.mock.patch.object(
+            olympus_pmccntr.glt_utils,
+            "run_command",
+            side_effect=RuntimeError("compiler failed"),
+        ), self.mock.patch.object(olympus_pmccntr.Path, "unlink"):
+            result, reason = olympus_pmccntr._execute_user_read_probe(
+                scheduler, "el0", self.mock_logger
+            )
+        self.assertIsNone(result)
+        self.assertIn("compiler failed", reason)
+
+        with self.mock.patch.object(
+            olympus_pmccntr, "USER_READ_PROBE_REQUIRED_FILES", ()
+        ), self.mock.patch.object(
+            olympus_pmccntr.glt_utils, "is_cli_available", return_value=True
+        ), self.mock.patch.object(
+            olympus_pmccntr.glt_utils,
+            "run_command",
+            return_value=subprocess.CompletedProcess(["make"], 0),
+        ), self.mock.patch.object(
+            olympus_pmccntr.Path, "is_file", return_value=True
+        ), self.mock.patch.object(
+            olympus_pmccntr.os, "access", return_value=True
+        ), self.mock.patch.object(
+            olympus_pmccntr.Path, "unlink"
+        ), self.mock.patch.object(
+            olympus_pmccntr.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["probe"], 20),
+        ):
+            result, reason = olympus_pmccntr._execute_user_read_probe(
+                scheduler, "long64", self.mock_logger
+            )
+        self.assertIsNone(result)
+        self.assertIn("timed out", reason)
+
+    def test_parse_rejects_nonzero_malformed_and_wrong_mode_results(self):
+        cases = (
+            (subprocess.CompletedProcess(["probe"], 1, stdout="", stderr="bad"), "status 1"),
+            (subprocess.CompletedProcess(["probe"], 0, stdout="not-json"), "invalid JSON"),
+            (
+                subprocess.CompletedProcess(["probe"], 0, stdout='{"mode":"long64"}'),
+                "unexpected result",
+            ),
+        )
+        for result, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    olympus_pmccntr._parse_user_read_probe_result(result, "el0")
+
+    def test_parse_maps_unstable_counter_to_inconclusive(self):
+        result = subprocess.CompletedProcess(
+            ["probe"], 3, stdout="", stderr="resource busy"
+        )
+
+        with self.assertRaisesRegex(
+            olympus_pmccntr.UserReadInconclusive, "resource busy"
+        ):
+            olympus_pmccntr._parse_user_read_probe_result(result, "el0")
+
+    def test_native_source_preserves_seqlock_and_pmccntr_ordering_contracts(self):
+        source = olympus_pmccntr.USER_READ_PROBE_SOURCE_DIR.joinpath(
+            "olympus_pmccntr_probe.c"
+        ).read_text(encoding="utf-8")
+        read_self = source.split("static int read_self", 1)[1].split(
+            "static int observe_event", 1
+        )[0]
+        lock_check = read_self.index("if (pc->lock == sequence)")
+        for pattern in (
+            "offset = pc->offset;",
+            "enabled = pc->time_enabled;",
+            "running = pc->time_running;",
+        ):
+            with self.subTest(pattern=pattern):
+                self.assertIn(pattern, read_self[:lock_check])
+
+        observe_event = source.split("static int observe_event", 1)[1]
+        self.assertLess(
+            observe_event.index("if (probe_pmccntr)"),
+            observe_event.index("PERF_EVENT_IOC_DISABLE"),
+        )
+        self.assertIn(
+            "observe_event(PERF_COUNT_HW_CPU_CYCLES, true, true, &target);",
+            observe_event,
+        )
+
+    def test_run_enables_and_restores_perf_user_access(self):
+        observation = {"mode": "el0"}
+        result = subprocess.CompletedProcess(
+            ["probe"], 0, stdout=json.dumps(observation), stderr=""
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            sysctl_path = Path(temp_dir) / "perf_user_access"
+            sysctl_path.write_text("0", encoding="ascii")
+            with self.mock.patch.object(
+                olympus_pmccntr, "USER_READ_SYSCTL_PATH", sysctl_path
+            ), self.mock.patch.object(
+                olympus_pmccntr,
+                "_execute_user_read_probe",
+                return_value=(result, ""),
+            ) as mock_execute:
+                parsed = olympus_pmccntr._run_user_read_probe(
+                    self.mock_sd, "el0", self.mock_logger
+                )
+
+            self.assertEqual(parsed, observation)
+            self.assertEqual(sysctl_path.read_text(encoding="ascii"), "0")
+            mock_execute.assert_called_once_with(self.mock_sd, "el0", self.mock_logger)
+
+    def test_run_restores_sysctl_after_probe_failure(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            sysctl_path = Path(temp_dir) / "perf_user_access"
+            sysctl_path.write_text("0", encoding="ascii")
+            with self.mock.patch.object(
+                olympus_pmccntr, "USER_READ_SYSCTL_PATH", sysctl_path
+            ), self.mock.patch.object(
+                olympus_pmccntr,
+                "_execute_user_read_probe",
+                return_value=(None, "probe failed"),
+            ):
+                with self.assertRaisesRegex(ValueError, "probe failed"):
+                    olympus_pmccntr._run_user_read_probe(
+                        self.mock_sd, "el0", self.mock_logger
+                    )
+
+            self.assertEqual(sysctl_path.read_text(encoding="ascii"), "0")
+
+    def test_run_reports_sysctl_restore_failure(self):
+        result = subprocess.CompletedProcess(
+            ["probe"], 0, stdout='{"mode":"el0"}', stderr=""
+        )
+        sysctl_path = self.mock.MagicMock(spec=Path)
+        sysctl_path.read_text.return_value = "0\n"
+        sysctl_path.write_text.side_effect = [1, OSError("read-only")]
+        with self.mock.patch.object(
+            olympus_pmccntr, "USER_READ_SYSCTL_PATH", sysctl_path
+        ), self.mock.patch.object(
+            olympus_pmccntr, "_execute_user_read_probe", return_value=(result, "")
+        ):
+            with self.assertRaisesRegex(ValueError, "restore.*read-only"):
+                olympus_pmccntr._run_user_read_probe(
+                    self.mock_sd, "el0", self.mock_logger
+                )
+
+    def test_run_reports_both_enable_and_restore_failures(self):
+        sysctl_path = self.mock.MagicMock(spec=Path)
+        sysctl_path.read_text.return_value = "0\n"
+        sysctl_path.write_text.side_effect = [
+            OSError("enable failed"),
+            OSError("restore failed"),
+        ]
+        with self.mock.patch.object(
+            olympus_pmccntr, "USER_READ_SYSCTL_PATH", sysctl_path
+        ), self.mock.patch.object(
+            olympus_pmccntr, "_execute_user_read_probe"
+        ) as mock_execute:
+            with self.assertRaisesRegex(ValueError, "enable failed.*restore failed"):
+                olympus_pmccntr._run_user_read_probe(
+                    self.mock_sd, "el0", self.mock_logger
+                )
+        mock_execute.assert_not_called()
+
+    def test_run_rejects_unknown_sysctl_value_before_building(self):
+        sysctl_path = self.mock.MagicMock(spec=Path)
+        sysctl_path.read_text.return_value = "unexpected"
+        with self.mock.patch.object(
+            olympus_pmccntr, "USER_READ_SYSCTL_PATH", sysctl_path
+        ), self.mock.patch.object(
+            olympus_pmccntr, "_execute_user_read_probe"
+        ) as mock_execute:
+            with self.assertRaisesRegex(ValueError, "Unexpected"):
+                olympus_pmccntr._run_user_read_probe(
+                    self.mock_sd, "el0", self.mock_logger
+                )
+        mock_execute.assert_not_called()
+
+
+class TestOlympusUserReadRuntime(GLTTestBase):
+    """Verify decorated test gating and result mapping for both new cases."""
+
+    def setUp(self):
+        super().setUp()
+        self.mock_sd.log_dir = "/session"
+        self.mock_nvdev = self.mock.patch(f"{MODULE_PATH}.NvDev").start()
+        self.addCleanup(self.mock_nvdev.stop)
+        self.mock_nvdev.return_value.is_cpu_type.return_value = True
+        self.mock_precondition = self.mock.patch(
+            f"{MODULE_PATH}._runtime_precondition_reason", return_value=""
+        ).start()
+        self.addCleanup(self.mock_precondition.stop)
+
+        el0 = {"mode": "el0", "pmccntr_sigill": True}
+        el0.update(TestOlympusUserReadValidation._counter())
+        long64 = TestOlympusUserReadValidation._long_observation()
+        self.mock_run = self.mock.patch(
+            f"{MODULE_PATH}._run_user_read_probe",
+            side_effect=lambda _sd, mode, _logger: long64 if mode == "long64" else el0,
+        ).start()
+        self.addCleanup(self.mock_run.stop)
+
+    def test_new_cases_have_standard_and_stress_plans(self):
+        for test_case in (
+            olympus_pmccntr.test_olympus_pmccntr_64bit_user_read,
+            olympus_pmccntr.test_olympus_pmccntr_el0_direct_read,
+        ):
+            with self.subTest(test_case=test_case.__name__):
+                self.assertEqual(set(test_case.plans), {"standard", "stress"})
+
+    def test_new_cases_skip_non_vera_before_building(self):
+        self.mock_nvdev.return_value.is_cpu_type.return_value = False
+        for test_case in (
+            olympus_pmccntr.test_olympus_pmccntr_64bit_user_read,
+            olympus_pmccntr.test_olympus_pmccntr_el0_direct_read,
+        ):
+            with self.subTest(test_case=test_case.__name__):
+                with self.assertRaises(GLTCore.GLTTestSkip):
+                    test_case(self.mock_sd, self.mock_logger)
+        self.mock_run.assert_not_called()
+
+    def test_new_cases_skip_when_oracle_preconditions_are_unavailable(self):
+        self.mock_precondition.return_value = "UEFI SMT is enabled"
+        for test_case in (
+            olympus_pmccntr.test_olympus_pmccntr_64bit_user_read,
+            olympus_pmccntr.test_olympus_pmccntr_el0_direct_read,
+        ):
+            with self.subTest(test_case=test_case.__name__):
+                with self.assertRaisesRegex(GLTCore.GLTTestSkip, "UEFI SMT"):
+                    test_case(self.mock_sd, self.mock_logger)
+        self.mock_run.assert_not_called()
+
+    def test_new_cases_fail_on_probe_errors(self):
+        self.mock_run.side_effect = ValueError("probe broken")
+        for test_case in (
+            olympus_pmccntr.test_olympus_pmccntr_64bit_user_read,
+            olympus_pmccntr.test_olympus_pmccntr_el0_direct_read,
+        ):
+            with self.subTest(test_case=test_case.__name__):
+                with self.assertRaisesRegex(GLTCore.GLTTestFail, "probe broken"):
+                    test_case(self.mock_sd, self.mock_logger)
+
+    def test_new_cases_map_unstable_observations_to_inconclusive(self):
+        self.mock_run.side_effect = olympus_pmccntr.UserReadInconclusive(
+            "counter rotated"
+        )
+        for test_case in (
+            olympus_pmccntr.test_olympus_pmccntr_64bit_user_read,
+            olympus_pmccntr.test_olympus_pmccntr_el0_direct_read,
+        ):
+            with self.subTest(test_case=test_case.__name__):
+                with self.assertRaisesRegex(GLTCore.GLTTestSkip, "counter rotated"):
+                    test_case(self.mock_sd, self.mock_logger)
+
+    def test_new_cases_pass_with_valid_observations(self):
+        olympus_pmccntr.test_olympus_pmccntr_64bit_user_read(
+            self.mock_sd, self.mock_logger
+        )
+        olympus_pmccntr.test_olympus_pmccntr_el0_direct_read(
+            self.mock_sd, self.mock_logger
+        )
+
+        self.assertEqual(
+            [call.args[1] for call in self.mock_run.call_args_list],
+            ["long64", "el0"],
+        )
 
 
 if __name__ == "__main__":
