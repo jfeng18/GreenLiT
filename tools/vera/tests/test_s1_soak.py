@@ -57,15 +57,31 @@ def test_new_kernel_errors_detects_markers():
 
 def test_run_soak_counts_iterations_and_failures():
     runner = mock.Mock(return_value=completed("1,,"))
-    stats = soak.run_soak(3600, "perf", "e", runner=runner,
-                          max_iterations=5, sleeper=lambda s: None)
+    probe = lambda: soak.one_count("perf", "e", runner)
+    stats = soak.run_soak(3600, probe, max_iterations=5, sleeper=lambda s: None)
     assert stats["iterations"] == 5 and stats["failed"] == 0
 
+
+def test_run_soak_aborts_when_first_iteration_fails():
+    """A wrong path or an unmounted filesystem must not burn the whole budget."""
     runner = mock.Mock(return_value=completed("<not counted>"))
-    stats = soak.run_soak(3600, "perf", "e", runner=runner,
-                          max_iterations=3, sleeper=lambda s: None)
+    probe = lambda: soak.one_count("perf", "e", runner)
+    stats = soak.run_soak(3600, probe, max_iterations=3, sleeper=lambda s: None)
+    assert stats["iterations"] == 1
+    assert stats["failed"] == 1
+    assert stats["aborted_on_first_iteration"]
+
+
+def test_run_soak_continues_after_later_failures():
+    calls = {"n": 0}
+
+    def probe():
+        calls["n"] += 1
+        return (calls["n"] > 1, "later failure")
+
+    stats = soak.run_soak(3600, probe, max_iterations=4, sleeper=lambda s: None)
+    assert stats["iterations"] == 4
     assert stats["failed"] == 3
-    assert "iteration 1" in stats["first_failure"]
 
 
 def test_main_pass_path(monkeypatch):

@@ -146,6 +146,22 @@ def check_cmdline(must_contain, flag_if_present, reader=None):
     return Result("cmdline", OK, "command line matches the expected baseline")
 
 
+def check_resctrl_mounted(reader=None):
+    """MPAM tests need resctrl mounted; an empty /sys/fs/resctrl is not a defect."""
+    reader = reader or _read_file
+    try:
+        mounts = reader("/proc/mounts")
+    except OSError as exc:
+        return Result("resctrl_mount", FAIL, f"cannot read /proc/mounts: {exc}")
+    mounted = any(len(line.split()) > 1 and line.split()[1] == "/sys/fs/resctrl"
+                  for line in mounts.splitlines())
+    if mounted:
+        return Result("resctrl_mount", OK, "resctrl is mounted")
+    return Result("resctrl_mount", WARN,
+                  "resctrl is not mounted; MPAM tests would fail or skip. "
+                  "Mount with: mount -t resctrl resctrl /sys/fs/resctrl")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expect-kernel")
@@ -171,6 +187,7 @@ def main(argv=None):
         check_leftover_modules(["vfio_pci", "vfio", "iommufd",
                                 "vera_pci_bar_assign", "vera_nmi_watchdog"]),
         check_cmdline(args.cmdline_require, args.cmdline_flag),
+        check_resctrl_mounted(),
     ]
     for result in results:
         print(f"{result.status:4} {result.name}: {result.detail}")

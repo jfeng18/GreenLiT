@@ -119,6 +119,12 @@ def run_soak(duration_sec, probe, runner=_run, now=time.monotonic,
             stats["failed"] += 1
             if stats["first_failure"] is None:
                 stats["first_failure"] = f"iteration {stats['iterations']}: {detail}"
+            # A failure on the very first iteration means the setup is wrong
+            # (bad path, unmounted resctrl, unsupported event). Stop immediately
+            # instead of burning the whole time budget on a broken probe.
+            if stats["iterations"] == 1:
+                stats["aborted_on_first_iteration"] = True
+                break
         sleeper(0)
     stats["elapsed_sec"] = now() - start
     return stats

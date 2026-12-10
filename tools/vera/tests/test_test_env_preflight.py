@@ -92,6 +92,12 @@ def test_cmdline_baseline_and_drift():
     assert preflight.check_cmdline([], ["hpmmiosize"], reader=drift).status == WARN
 
 
+def test_resctrl_mount_check():
+    mounted = "resctrl /sys/fs/resctrl resctrl rw 0 0\n"
+    assert preflight.check_resctrl_mounted(reader=lambda p: mounted).status == OK
+    assert preflight.check_resctrl_mounted(reader=lambda p: "").status == WARN
+
+
 def test_main_fails_when_any_check_fails(monkeypatch):
     monkeypatch.setattr(preflight, "check_kernel_release",
                         lambda expect: preflight.Result("k", FAIL, "bad"))
