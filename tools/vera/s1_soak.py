@@ -16,6 +16,7 @@ sysfs/procfs, loads modules, changes configuration or reboots the target.
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -82,9 +83,29 @@ def one_count(perf_cmd, event, runner=_run):
     return True, "counted"
 
 
-def run_soak(duration_sec, perf_cmd, event, runner=_run, now=time.monotonic,
+def one_cmd(cmd, runner=_run):
+    """Return (ok, detail) for one iteration of an arbitrary probe command.
+
+    Used for non-perf probes (resctrl reads, SPE capture, ...). The pass rule is
+    the same as for perf: exit 0 and no "not supported/not counted" output.
+    """
+    try:
+        proc = runner(cmd)
+    except subprocess.TimeoutExpired:
+        return False, f"probe stalled for {_PERF_TIMEOUT}s"
+    except OSError as exc:
+        return False, str(exc)
+    output = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0:
+        return False, " ".join(output.splitlines())
+    if "<not supported>" in output or "<not counted>" in output:
+        return False, "probe reported not supported/not counted"
+    return True, "ok"
+
+
+def run_soak(duration_sec, probe, runner=_run, now=time.monotonic,
              sleeper=time.sleep, max_iterations=None):
-    """Soak the event, returning a stats dict with a verdict."""
+    """Soak the probe callable, returning a stats dict with a verdict."""
     stats = {"iterations": 0, "failed": 0, "first_failure": None}
     start = now()
     while True:
@@ -92,7 +113,7 @@ def run_soak(duration_sec, perf_cmd, event, runner=_run, now=time.monotonic,
             break
         if now() - start >= duration_sec:
             break
-        ok, detail = one_count(perf_cmd, event, runner)
+        ok, detail = probe()
         stats["iterations"] += 1
         if not ok:
             stats["failed"] += 1
@@ -105,21 +126,30 @@ def run_soak(duration_sec, perf_cmd, event, runner=_run, now=time.monotonic,
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--event", required=True,
+    parser.add_argument("--event",
                         help="perf event spec, e.g. nvidia_pcie_pmu_0_rc_0/cycles/")
+    parser.add_argument("--cmd",
+                        help="arbitrary probe command to run repeatedly instead")
     parser.add_argument("--minutes", type=float, default=30.0)
     parser.add_argument("--perf", default="perf")
     parser.add_argument("--max-iterations", type=int)
     args = parser.parse_args(argv)
+
+    if bool(args.event) == bool(args.cmd):
+        parser.error("give exactly one of --event or --cmd")
+    if args.cmd:
+        probe_cmd = shlex.split(args.cmd)
+        probe = lambda: one_cmd(probe_cmd)
+    else:
+        probe = lambda: one_count(args.perf, args.event)
 
     cursor = journal_cursor()
     if cursor is None:
         print("FAIL: cannot obtain a journal cursor; cannot observe the kernel log")
         return 2
 
-    print(f"soaking {args.event} for {args.minutes} minute(s)")
-    stats = run_soak(args.minutes * 60, args.perf, args.event,
-                     max_iterations=args.max_iterations)
+    print(f"soaking {args.event or args.cmd} for {args.minutes} minute(s)")
+    stats = run_soak(args.minutes * 60, probe, max_iterations=args.max_iterations)
     print(f"iterations={stats['iterations']} failed={stats['failed']} "
           f"elapsed={stats['elapsed_sec']:.1f}s")
 
@@ -135,7 +165,7 @@ def main(argv=None):
         return 1
 
     # A soak that ends in a different state than it started is not a pass.
-    ok, detail = one_count(args.perf, args.event)
+    ok, detail = probe()
     if not ok:
         print(f"FAIL: the post-soak single-point run differs: {detail}")
         return 1
