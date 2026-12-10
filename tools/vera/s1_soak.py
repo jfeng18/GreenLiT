@@ -15,10 +15,12 @@ sysfs/procfs, loads modules, changes configuration or reboots the target.
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 
 _PERF_TIMEOUT = 30
@@ -130,6 +132,74 @@ def run_soak(duration_sec, probe, runner=_run, now=time.monotonic,
     return stats
 
 
+def run_many(probes, duration_sec, max_iterations=None):
+    """Run several probes concurrently in one shared observation window.
+
+    Returns {name: stats}. A single journal cursor is taken by the caller around
+    the whole window, so kernel errors are attributed to the combination, not to
+    whichever probe happened to fail first.
+    """
+    results = {}
+    threads = []
+
+    def worker(name, probe):
+        results[name] = run_soak(duration_sec, probe, max_iterations=max_iterations)
+
+    for name, probe in probes.items():
+        thread = threading.Thread(target=worker, args=(name, probe), daemon=True)
+        thread.start()
+        threads.append(thread)
+    for thread in threads:
+        thread.join()
+    return results
+
+
+def run_multi(args):
+    """Soak several probes in one window and write an evidence bundle."""
+    probes = {}
+    for item in args.probe:
+        name, _, cmd = item.partition("=")
+        if not name or not cmd:
+            raise SystemExit(f"--probe expects NAME=CMD, got {item!r}")
+        probes[name] = (lambda cmd=cmd: one_cmd(shlex.split(cmd)))
+    if not probes:
+        raise SystemExit("no probes given")
+
+    out = args.out or f"soak-{time.strftime('%Y%m%d-%H%M%S')}"
+    os.makedirs(out, exist_ok=True)
+
+    cursor = journal_cursor()
+    if cursor is None:
+        print("FAIL: cannot obtain a journal cursor; cannot observe the kernel log")
+        return 2
+
+    results = run_many(probes, args.minutes * 60, args.max_iterations)
+    errors = new_kernel_errors(cursor)
+
+    failed = False
+    for name, stats in results.items():
+        ok, detail = probes[name]()
+        print(f"{name}: iterations={stats['iterations']} failed={stats['failed']} "
+              f"post_control={'ok' if ok else detail}")
+        if stats["failed"] or not ok:
+            failed = True
+
+    if errors is None:
+        print("FAIL: cannot read the kernel log for the soak window")
+        return 2
+    with open(os.path.join(out, "kernel-new.log"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(errors))
+    with open(os.path.join(out, "summary.json"), "w", encoding="utf-8") as fh:
+        json.dump(results, fh, indent=2)
+    if errors:
+        print(f"FAIL: {len(errors)} new kernel error line(s); see {out}/kernel-new.log")
+        return 1
+    if failed:
+        return 1
+    print(f"PASS: all probes stable; evidence in {out}")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--event",
@@ -139,7 +209,13 @@ def main(argv=None):
     parser.add_argument("--minutes", type=float, default=30.0)
     parser.add_argument("--perf", default="perf")
     parser.add_argument("--max-iterations", type=int)
+    parser.add_argument("--probe", action="append", default=[],
+                        help="NAME=CMD to soak concurrently with other probes")
+    parser.add_argument("--out", help="directory for the evidence bundle")
     args = parser.parse_args(argv)
+
+    if args.probe:
+        return run_multi(args)
 
     if bool(args.event) == bool(args.cmd):
         parser.error("give exactly one of --event or --cmd")

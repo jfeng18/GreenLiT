@@ -77,7 +77,7 @@ def test_run_soak_continues_after_later_failures():
 
     def probe():
         calls["n"] += 1
-        return (calls["n"] > 1, "later failure")
+        return (calls["n"] == 1, "later failure")
 
     stats = soak.run_soak(3600, probe, max_iterations=4, sleeper=lambda s: None)
     assert stats["iterations"] == 4
@@ -117,3 +117,30 @@ def test_main_fails_when_post_soak_run_differs(monkeypatch):
 def test_main_fails_without_journal_cursor(monkeypatch):
     monkeypatch.setattr(soak, "journal_cursor", lambda: None)
     assert soak.main(["--event", "e"]) == 2
+
+
+def test_run_many_collects_each_probe():
+    probes = {"a": lambda: (True, ""), "b": lambda: (True, "")}
+    results = soak.run_many(probes, 3600, max_iterations=2)
+    assert set(results) == {"a", "b"}
+    assert all(s["iterations"] == 2 and s["failed"] == 0 for s in results.values())
+
+
+def test_run_multi_writes_evidence_and_passes(tmp_path, monkeypatch):
+    monkeypatch.setattr(soak, "journal_cursor", lambda: "cursor")
+    monkeypatch.setattr(soak, "new_kernel_errors", lambda c: [])
+    monkeypatch.setattr(soak, "one_cmd", lambda cmd: (True, ""))
+    args = mock.Mock(probe=["a=true", "b=true"], minutes=0.001,
+                     out=str(tmp_path), max_iterations=2)
+    assert soak.run_multi(args) == 0
+    assert (tmp_path / "summary.json").exists()
+    assert (tmp_path / "kernel-new.log").exists()
+
+
+def test_run_multi_fails_on_new_kernel_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(soak, "journal_cursor", lambda: "cursor")
+    monkeypatch.setattr(soak, "new_kernel_errors", lambda c: ["BUG: x"])
+    monkeypatch.setattr(soak, "one_cmd", lambda cmd: (True, ""))
+    args = mock.Mock(probe=["a=true"], minutes=0.001, out=str(tmp_path),
+                     max_iterations=1)
+    assert soak.run_multi(args) == 1
