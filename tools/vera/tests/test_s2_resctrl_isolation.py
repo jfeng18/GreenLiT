@@ -39,15 +39,34 @@ def test_l3_schemata_line_tolerates_indent(tmp_path):
     assert s2.l3_schemata_line(tmp_path, "s2_busy") is None
 
 
-def test_echo_l3_schemata_writes_back_unchanged(tmp_path):
+def test_write_l3_schemata(tmp_path):
     group = tmp_path / "s2_busy"
     group.mkdir()
     (group / "schemata").write_text("    L3:1=ffff;2=ffff\n")
-    s2.echo_l3_schemata(tmp_path, "s2_busy")
-    assert (group / "schemata").read_text() == "L3:1=ffff;2=ffff\n"
+    s2.write_l3_schemata(tmp_path, "s2_busy")
+    assert (group / "schemata").read_text() == "L3:1=f;2=f\n"
     (group / "schemata").write_text("    MB:0=100\n")
     with pytest.raises(RuntimeError):
-        s2.echo_l3_schemata(tmp_path, "s2_busy")
+        s2.write_l3_schemata(tmp_path, "s2_busy")
+
+
+def test_write_l3_schemata_accepts_zero_padded_readback(tmp_path):
+    group = tmp_path / "s2_busy"
+    group.mkdir()
+    (group / "schemata").write_text("    L3:1=ffff\n")
+    # Simulate a kernel that zero-pads hex masks on readback.
+    original = s2.l3_schemata_line
+    calls = {"n": 0}
+
+    def fake_line(root, name):
+        calls["n"] += 1
+        return "L3:1=000f" if calls["n"] > 1 else original(root, name)
+
+    s2.l3_schemata_line = fake_line
+    try:
+        s2.write_l3_schemata(tmp_path, "s2_busy")
+    finally:
+        s2.l3_schemata_line = original
 
 
 def test_read_occupancy_sum_all_domains(tmp_path):
@@ -107,4 +126,4 @@ def test_busy_command_matches_verified_method():
     assert cmd[:3] == ["numactl", "--cpunodebind=0", "--membind=0"]
     shell = cmd[-1]
     assert "echo $$ > /sys/fs/resctrl/s2_busy/tasks" in shell
-    assert "--vm-keep" in shell and "--timeout 90s" in shell
+    assert "--vm-keep" in shell and "--timeout 60s" in shell

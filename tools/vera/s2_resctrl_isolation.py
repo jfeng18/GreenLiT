@@ -8,12 +8,12 @@ Proves that concurrent resctrl groups behave sanely while they come and go:
   an idle group in the same window (attribution, not a performance SLA);
 * no new BUG/WARNING/timeout records appear in the kernel log.
 
-Method verified on the Vera DUT (2026-12-10, diag-group-occupancy.txt):
-the busy group gets an explicit L3 schemata write (the current values are
-written back unchanged), the workload is numactl-bound to the first NUMA node
-with CPUs and runs stress-ng --vm-keep, and occupancy is sampled once per
-second, summed over all mon_L3_* domains. Without these, readings can stay at
-zero even though the workload is running.
+Method verified on the Vera DUT (2026-12-10, diag-group-occupancy.txt and
+three consecutive 10s manual runs): each group gets an explicit 4-way L3
+schemata write, the workload is numactl-bound to the first NUMA node with
+CPUs and runs stress-ng --vm-keep for a short 10-second window, and occupancy
+is sampled once per second, summed over all mon_L3_* domains. Without these,
+readings can stay at zero even though the workload is running.
 
 This does NOT verify bandwidth/cache allocation guarantees, and it must not
 run while another test is using resctrl. Groups and workers are always
@@ -57,20 +57,29 @@ def l3_schemata_line(root, group):
     return None
 
 
-def echo_l3_schemata(root, group):
-    """Write the current L3 schemata values back unchanged.
+def write_l3_schemata(root, group, ways=4):
+    """Restrict the group to `ways` L3 ways, as the GreenLiT workload does.
 
-    An explicit write is part of the verified method for observing non-zero
-    group occupancy on Vera; writing the existing values changes nothing
-    about the allocation itself.
+    The mask is built from the group's own domain list (no hardcoded domain
+    IDs). Readback is compared numerically: kernels may zero-pad hex masks.
     """
     line = l3_schemata_line(root, group)
     if line is None:
         raise RuntimeError(f"{group}: no L3 line in schemata")
+    mask = (1 << ways) - 1
+    domains = [entry.split("=", 1)[0].strip()
+               for entry in line[len("L3:"):].split(";") if "=" in entry]
+    if not domains:
+        raise RuntimeError(f"{group}: no L3 domains in {line!r}")
+    write_line = "L3:" + ";".join(f"{dom}={mask:x}" for dom in domains)
     with open(Path(root) / group / "schemata", "w", encoding="utf-8") as fh:
-        fh.write(line + "\n")
-    if l3_schemata_line(root, group) != line:
-        raise RuntimeError(f"{group}: schemata readback differs")
+        fh.write(write_line + "\n")
+    readback = l3_schemata_line(root, group)
+    applied = [entry.split("=", 1)[1].strip()
+               for entry in (readback or "")[len("L3:"):].split(";")
+               if "=" in entry]
+    if not applied or any(int(m, 16) != mask for m in applied):
+        raise RuntimeError(f"{group}: schemata readback {readback!r}")
 
 
 def create_group(root, name):
@@ -130,14 +139,16 @@ def busy_command(root, name, node, seconds):
     return ["numactl", f"--cpunodebind={node}", f"--membind={node}",
             "sh", "-c",
             f"echo $$ > {tasks}; exec stress-ng --vm 4 --vm-bytes 256M "
-            f"--vm-keep --timeout {int(seconds) + 30}s"]
+            f"--vm-keep --timeout {int(seconds)}s"]
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default="/sys/fs/resctrl")
-    parser.add_argument("--seconds", type=float, default=60.0,
-                        help="sampling window per round")
+    parser.add_argument("--seconds", type=float, default=10.0,
+                        help="sampling window per round; the verified "
+                             "method uses a short 10s workload sampled "
+                             "once per second")
     parser.add_argument("--rounds", type=int, default=3,
                         help="create/sample/remove cycles (leak check)")
     parser.add_argument("--out", required=True, help="evidence directory")
@@ -170,7 +181,7 @@ def main(argv=None):
             try:
                 for name in _GROUPS:
                     create_group(args.root, name)
-                    echo_l3_schemata(args.root, name)
+                    write_l3_schemata(args.root, name)
                 workers.append(subprocess.Popen(
                     busy_command(args.root, "s2_busy", node, args.seconds),
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
