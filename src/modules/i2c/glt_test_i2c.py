@@ -33,7 +33,7 @@ from scripts import check_kernel_config
 
 
 _I2C_ACPI_RUNTIME_PM_BUG_HEADER = "BUG: sleeping function called from invalid context"
-_I2C_ACPI_RUNTIME_PM_COMMAND_TIMEOUT = 10
+_I2C_ACPI_RUNTIME_PM_COMMAND_TIMEOUT = 60
 _I2C_ACPI_RUNTIME_PM_IPMI_READY_TIMEOUT = 90
 _I2C_ACPI_RUNTIME_PM_IPMI_READY_INTERVAL = 2
 _I2C_ACPI_RUNTIME_PM_IPMI_TRIGGER_ATTEMPTS = 5
@@ -205,7 +205,7 @@ def _run_ipmitool_mc_info(logger, timeout_seconds=_I2C_ACPI_RUNTIME_PM_COMMAND_T
     try:
         # Use shell=False to prevent command injection (CWE-78)
         result = subprocess.run(
-            ["ipmitool", "mc", "info"], capture_output=True,
+            ["ipmitool", "-N", "45", "-R", "1", "mc", "info"], capture_output=True,
             shell=False, text=True, check=False,
             timeout=timeout_seconds
         )
