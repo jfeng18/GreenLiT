@@ -231,10 +231,11 @@ def _perf_event_open(pmu_path, config, config1=0, config2=0, syscall_fn=None):
 def _kprobe_write(spec):
     """Register one kprobe event, e.g. 'r:cspmu_f2 nv_cspmu_event_filter2 $retval'.
 
-    Must use "w", not "a": opening kprobe_events with O_APPEND fails with
-    EINVAL on this kernel (the append-time seek is unsupported).
+    Must use "r+": "a" (O_APPEND) fails with EINVAL on this kernel, and "w"
+    (O_TRUNC) would delete already-registered probes when several probes are
+    registered in sequence.
     """
-    with open(os.path.join(_TRACING, "kprobe_events"), "w",
+    with open(os.path.join(_TRACING, "kprobe_events"), "r+",
               encoding="ascii") as fh:
         fh.write(spec + "\n")
 
@@ -250,7 +251,7 @@ def _trace_clear():
 
 
 def _kprobe_remove(name):
-    with open(os.path.join(_TRACING, "kprobe_events"), "w",
+    with open(os.path.join(_TRACING, "kprobe_events"), "r+",
               encoding="ascii") as fh:
         fh.write("-:" + name + "\n")
 
