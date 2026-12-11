@@ -229,15 +229,20 @@ def _perf_event_open(pmu_path, config, config1=0, config2=0, syscall_fn=None):
 
 
 def _kprobe_write(spec):
-    """Register one kprobe event, e.g. 'r:cspmu_f2 nv_cspmu_event_filter2 $retval'.
+    """Register AND enable one kprobe event.
 
-    Must use "r+": "a" (O_APPEND) fails with EINVAL on this kernel, and "w"
-    (O_TRUNC) would delete already-registered probes when several probes are
-    registered in sequence.
+    Must use "r+" ("a" fails with EINVAL, "w" truncates other probes). New
+    kprobes default to enable=0 on this kernel, so without the explicit
+    enable write the probe never fires and the case would report a bogus
+    "stimulus never reached" failure.
     """
     with open(os.path.join(_TRACING, "kprobe_events"), "r+",
               encoding="ascii") as fh:
         fh.write(spec + "\n")
+    name = spec.split()[0].split(":", 1)[1]  # strip the r:/p: prefix
+    with open(os.path.join(_TRACING, "events", "kprobes", name, "enable"),
+              "w", encoding="ascii") as fh:
+        fh.write("1\n")
 
 
 def _trace_read():
