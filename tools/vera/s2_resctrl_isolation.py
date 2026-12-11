@@ -18,6 +18,16 @@ readings can stay at zero even though the workload is running.
 This does NOT verify bandwidth/cache allocation guarantees, and it must not
 run while another test is using resctrl. Groups and workers are always
 cleaned up, including on failure.
+
+Driver behavior root-caused on Vera (2026-12-11, see R-20261210-13 #8):
+every llc_occupancy read allocates a CSU counter on the fly, and a config
+rewrite discards that sample as 0. A single read therefore always returns 0;
+one group read continuously works; two groups read alternately always return
+0 because their configs rewrite each other. This script doubles as a
+reproducer for that defect. To verify attribution on such a driver, sample
+within one group continuously and across groups sequentially, not
+alternately. Also note GreenLiT's managed_mount unmounts resctrl after a
+test, so always re-check the mount before probing.
 """
 
 import argparse
