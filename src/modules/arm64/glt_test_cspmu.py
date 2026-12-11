@@ -30,8 +30,17 @@ taken (userspace cannot see the raw PMIIDR register), that filter2 is programmed
 into PMEVFILT2R, or that reset_ev_filter releases address-filter slots. Those
 need kernel observation, and are deferred until they can be developed against a
 live target instead of against the patch text.
+
+Observational cases (added after the on-target preflight proved the symbols
+exist and kprobes attach):
+
+* ``test_cspmu_filter2_abi`` -- a kretprobe on nv_cspmu_event_filter2() proves
+  the driver reads attr.config2 and applies NV_PCIE_V2_FILTER2_ID_MASK;
+* ``test_cspmu_reset_ev_filter_lifecycle`` -- kprobes on the TGT set/reset
+  paths prove address-filter configuration is paired with its release.
 """
 
+import ctypes
 import glob
 import os
 import re
@@ -161,3 +170,185 @@ def test_cspmu_revision_template_matching(_, logger):
         GLTCore.GLTTestResult.fail(
             "instances with identical product/variant/revision expose different "
             "templates: " + "; ".join(mismatched))
+
+
+# ---- Observational cases (kprobe-based, proven attachable on target) ----
+
+_TRACING = "/sys/kernel/debug/tracing"
+_PERF_EVENT_OPEN_NR = 241  # aarch64
+# struct perf_event_attr offsets used by the raw buffer builder.
+_ATTR_TYPE, _ATTR_SIZE, _ATTR_CONFIG = 0, 4, 8
+_ATTR_CONFIG1, _ATTR_CONFIG2 = 56, 64
+_ATTR_BUF_SIZE = 256
+_V2_FILTER2_ID_MASK = 0x1f
+# TGT: filter = config >> 3, ADDR_EN = BIT(8); config=0x800 sets ADDR_EN.
+_TGT_ADDR_EN_CONFIG = 0x800
+_TGT_RD_BYTES = 0x0
+_V2_RD_BYTES = 0x0
+
+
+def _rc_devices():
+    """PCIe v2 RC instances (nvidia_pcie_pmu_<socket>_rc_<n>)."""
+    return [p for p in _devices()
+            if re.search(r"nvidia_pcie_pmu_\d+_rc_\d+$", p)]
+
+
+def _tgt_devices():
+    return [p for p in _devices()
+            if re.search(r"nvidia_pcie_tgt_pmu_\d+_rc_\d+$", p)]
+
+
+def _first_cpu(path):
+    """First CPU of the PMU cpumask (uncore counts only on affiliated CPUs)."""
+    try:
+        text = _read(os.path.join(path, "cpumask"))
+        return int(re.split(r"[-,]", text.strip())[0])
+    except (OSError, ValueError):
+        return 0
+
+
+def _perf_event_open(pmu_path, config, config1=0, config2=0, syscall_fn=None):
+    """Open an uncore event with the calling convention uncore requires.
+
+    pid=-1 (system-wide), first CPU of the PMU cpumask, flags=0. Returns the
+    fd on success, or a negative errno on failure. No perf(1) involved.
+    """
+    with open(os.path.join(pmu_path, "type"), encoding="ascii") as fh:
+        pmu_type = int(fh.read().strip())
+    buf = bytearray(_ATTR_BUF_SIZE)
+    buf[_ATTR_TYPE:_ATTR_TYPE + 4] = pmu_type.to_bytes(4, "little")
+    buf[_ATTR_SIZE:_ATTR_SIZE + 4] = _ATTR_BUF_SIZE.to_bytes(4, "little")
+    buf[_ATTR_CONFIG:_ATTR_CONFIG + 8] = config.to_bytes(8, "little")
+    buf[_ATTR_CONFIG1:_ATTR_CONFIG1 + 8] = config1.to_bytes(8, "little")
+    buf[_ATTR_CONFIG2:_ATTR_CONFIG2 + 8] = config2.to_bytes(8, "little")
+    if syscall_fn is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        syscall_fn = libc.syscall
+    return syscall_fn(_PERF_EVENT_OPEN_NR, bytes(buf), -1,
+                      _first_cpu(pmu_path), -1, 0)
+
+
+def _kprobe_write(spec):
+    """Register one kprobe event, e.g. 'r:cspmu_f2 nv_cspmu_event_filter2 $retval'."""
+    with open(os.path.join(_TRACING, "kprobe_events"), "a",
+              encoding="ascii") as fh:
+        fh.write(spec + "\n")
+
+
+def _trace_read():
+    with open(os.path.join(_TRACING, "trace"), encoding="ascii") as fh:
+        return fh.read()
+
+
+def _trace_clear():
+    with open(os.path.join(_TRACING, "trace"), "w", encoding="ascii") as fh:
+        fh.write("")
+
+
+def _kprobe_remove(name):
+    with open(os.path.join(_TRACING, "kprobe_events"), "a",
+              encoding="ascii") as fh:
+        fh.write("-:" + name + "\n")
+
+
+def _observability_skip(kallsyms_path="/proc/kallsyms"):
+    """Why a kprobe-based case cannot run, or None when it can."""
+    if not os.path.isdir(_TRACING):
+        return "debugfs tracing is unavailable"
+    if not os.access(os.path.join(_TRACING, "kprobe_events"), os.W_OK):
+        return "kprobe_events is not writable"
+    try:
+        with open(kallsyms_path, encoding="ascii") as fh:
+            symbols = fh.read()
+    except OSError:
+        return "cannot read kallsyms"
+    for sym in ("nv_cspmu_event_filter2", "pcie_tgt_pmu_set_ev_filter",
+                "pcie_tgt_pmu_reset_ev_filter", "pcie_tgt_pmu_config_addr_filter"):
+        if sym not in symbols:
+            return f"required symbol {sym} is absent"
+    return None
+
+
+@GLTCore.GLTTestAttr()
+@GLTCore.GLTPlan("standard")
+def test_cspmu_filter2_abi(_, logger):
+    """nv_cspmu_event_filter2() must read attr.config2 and apply the mask.
+
+    A kretprobe returns the driver's computed filter value; the case opens an
+    RC event with config2=0x15 and requires the probe to fire with that value
+    (0x15 & 0x1f). A miss means the stimulus never reached the function and is
+    a FAIL, not a silent pass.
+    """
+    devices = _rc_devices()
+    if not devices:
+        GLTCore.GLTTestResult.skip("no PCIe v2 RC CSPMU instances")
+    reason = _observability_skip()
+    if reason:
+        GLTCore.GLTTestResult.skip(reason)
+    config2 = 0x15
+    _kprobe_write("r:cspmu_f2 nv_cspmu_event_filter2 $retval")
+    try:
+        _trace_clear()
+        fd = _perf_event_open(devices[0], _V2_RD_BYTES, 0, config2)
+        if fd < 0:
+            GLTCore.GLTTestResult.fail(
+                f"perf_event_open on {devices[0]} failed with errno {-fd}")
+        os.close(fd)
+        trace = _trace_read()
+    finally:
+        _kprobe_remove("cspmu_f2")
+    hits = re.findall(r"cspmu_f2:.*?retval=(0x[0-9a-fA-F]+|\d+)", trace)
+    logger.info("filter2 kretprobe hits: %s", hits)
+    if not hits:
+        GLTCore.GLTTestResult.fail(
+            "nv_cspmu_event_filter2 was not called for a config2 event; "
+            "the stimulus never reached the driver")
+    expected = config2 & _V2_FILTER2_ID_MASK
+    if any(int(h, 0) == expected for h in hits):
+        return
+    GLTCore.GLTTestResult.fail(
+        f"filter2 computed value mismatch: expected {expected:#x}, got {hits}")
+
+
+@GLTCore.GLTTestAttr()
+@GLTCore.GLTPlan("standard")
+def test_cspmu_reset_ev_filter_lifecycle(_, logger):
+    """TGT address-filter configuration must pair with its release.
+
+    config=0x800 sets ADDR_EN, so creating the event must call set_ev_filter
+    (config_addr_filter en) and closing it must call reset_ev_filter
+    (config_addr_filter !en). Unpaired counts indicate a slot leak or a reset
+    that never happened.
+    """
+    devices = _tgt_devices()
+    if not devices:
+        GLTCore.GLTTestResult.skip("no PCIe target CSPMU instances")
+    reason = _observability_skip()
+    if reason:
+        GLTCore.GLTTestResult.skip(reason)
+    for name, sym in (("cspmu_set", "pcie_tgt_pmu_set_ev_filter"),
+                      ("cspmu_rst", "pcie_tgt_pmu_reset_ev_filter"),
+                      ("cspmu_cfg", "pcie_tgt_pmu_config_addr_filter")):
+        _kprobe_write("p:" + name + " " + sym)
+    try:
+        _trace_clear()
+        fd = _perf_event_open(devices[0], _TGT_ADDR_EN_CONFIG | _TGT_RD_BYTES,
+                              0x100000000, 0xffffffff)
+        if fd < 0:
+            GLTCore.GLTTestResult.fail(
+                f"perf_event_open on {devices[0]} failed with errno {-fd}")
+        os.close(fd)
+        trace = _trace_read()
+    finally:
+        for name in ("cspmu_set", "cspmu_rst", "cspmu_cfg"):
+            _kprobe_remove(name)
+    counts = {name: len(re.findall(name + ":", trace))
+              for name in ("cspmu_set", "cspmu_rst", "cspmu_cfg")}
+    logger.info("set/reset/config probe hits: %s", counts)
+    if not counts["cspmu_set"] or not counts["cspmu_rst"]:
+        GLTCore.GLTTestResult.fail(
+            f"set/reset path not exercised by an ADDR_EN event: {counts}")
+    if counts["cspmu_cfg"] != 2:
+        GLTCore.GLTTestResult.fail(
+            "address-filter configure/release not paired: expected 2 calls, "
+            f"got {counts['cspmu_cfg']}")

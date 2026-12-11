@@ -119,3 +119,124 @@ class TestCspmuTests(GLTTestBase):
                     cspmu, "_names", return_value=["a"]):
             with self.assertRaises(GLTTestSkip):
                 cspmu.test_cspmu_revision_template_matching(None, self.mock_logger)
+
+
+class TestCspmuObservationalHelpers(GLTTestBase):
+    """Layout of the raw perf_event_open buffer and CPU selection."""
+
+    def _pmu_dir(self, tmp, type_value="42", cpumask="3"):
+        tmp = Path(tmp)
+        (tmp / "type").write_text(type_value + "\n")
+        (tmp / "cpumask").write_text(cpumask + "\n")
+        return str(tmp)
+
+    def test_perf_event_open_buffer_layout(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            pmu = self._pmu_dir(tmp)
+            syscall_fn = self.mock.Mock(return_value=7)
+            fd = cspmu._perf_event_open(pmu, 0x800, 0x100000000, 0x15,
+                                        syscall_fn=syscall_fn)
+        self.assertEqual(fd, 7)
+        nr, buf, pid, cpu, group, flags = syscall_fn.call_args[0]
+        self.assertEqual((nr, pid, group, flags), (241, -1, -1, 0))
+        self.assertEqual(cpu, 3)
+        self.assertEqual(int.from_bytes(buf[0:4], "little"), 42)
+        self.assertEqual(int.from_bytes(buf[4:8], "little"), 256)
+        self.assertEqual(int.from_bytes(buf[8:16], "little"), 0x800)
+        self.assertEqual(int.from_bytes(buf[56:64], "little"), 0x100000000)
+        self.assertEqual(int.from_bytes(buf[64:72], "little"), 0x15)
+
+    def test_first_cpu_parses_masks(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            pmu = self._pmu_dir(tmp, cpumask="0-3")
+            self.assertEqual(cspmu._first_cpu(pmu), 0)
+            (Path(pmu) / "cpumask").write_text("88\n")
+            self.assertEqual(cspmu._first_cpu(pmu), 88)
+            (Path(pmu) / "cpumask").unlink()
+            self.assertEqual(cspmu._first_cpu(pmu), 0)
+
+
+class TestCspmuObservationalTests(GLTTestBase):
+    """PASS/FAIL/SKIP semantics of the kprobe-based cases."""
+
+    def _common(self, trace):
+        import contextlib
+        stack = contextlib.ExitStack()
+        stack.enter_context(self.mock.patch.object(cspmu, "_observability_skip",
+                                                   return_value=None))
+        stack.enter_context(self.mock.patch.object(cspmu, "_perf_event_open",
+                                                   return_value=7))
+        stack.enter_context(self.mock.patch.object(cspmu, "_trace_read",
+                                                   return_value=trace))
+        for name in ("_kprobe_write", "_kprobe_remove", "_trace_clear"):
+            stack.enter_context(self.mock.patch.object(cspmu, name))
+        stack.enter_context(self.mock.patch.object(cspmu.os, "close"))
+        return stack
+
+    def test_filter2_passes_on_matching_retval(self):
+        with self.mock.patch.object(cspmu, "_rc_devices", return_value=[PMU_A]), \
+                self._common("cspmu_f2: (nv_cspmu_event_filter2) retval=0x15"):
+            cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
+
+    def test_filter2_fails_when_probe_never_fires(self):
+        with self.mock.patch.object(cspmu, "_rc_devices", return_value=[PMU_A]), \
+                self._common("unrelated line"):
+            with self.assertRaises(GLTTestFail):
+                cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
+
+    def test_filter2_fails_on_value_mismatch(self):
+        with self.mock.patch.object(cspmu, "_rc_devices", return_value=[PMU_A]), \
+                self._common("cspmu_f2: (nv_cspmu_event_filter2) retval=0x0"):
+            with self.assertRaises(GLTTestFail):
+                cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
+
+    def test_filter2_fails_on_open_error(self):
+        with self.mock.patch.object(cspmu, "_rc_devices", return_value=[PMU_A]), \
+                self.mock.patch.object(cspmu, "_observability_skip", return_value=None), \
+                self.mock.patch.object(cspmu, "_perf_event_open", return_value=-22), \
+                self.mock.patch.object(cspmu, "_kprobe_write"), \
+                self.mock.patch.object(cspmu, "_kprobe_remove"), \
+                self.mock.patch.object(cspmu, "_trace_clear"):
+            with self.assertRaises(GLTTestFail):
+                cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
+
+    def test_filter2_skips_without_devices(self):
+        with self.mock.patch.object(cspmu, "_rc_devices", return_value=[]):
+            with self.assertRaises(GLTTestSkip):
+                cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
+
+    def test_filter2_skips_when_not_observable(self):
+        with self.mock.patch.object(cspmu, "_rc_devices", return_value=[PMU_A]), \
+                self.mock.patch.object(cspmu, "_observability_skip",
+                                       return_value="kprobe_events is not writable"):
+            with self.assertRaises(GLTTestSkip):
+                cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
+
+    def _reset_trace(self, n_set, n_rst, n_cfg):
+        return ("cspmu_set: (set)\n" * n_set +
+                "cspmu_rst: (reset)\n" * n_rst +
+                "cspmu_cfg: (config)\n" * n_cfg)
+
+    def test_reset_passes_on_paired_configure_release(self):
+        with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[PMU_A]), \
+                self._common(self._reset_trace(1, 1, 2)):
+            cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
+
+    def test_reset_fails_on_unpaired_release(self):
+        with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[PMU_A]), \
+                self._common(self._reset_trace(1, 1, 1)):
+            with self.assertRaises(GLTTestFail):
+                cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
+
+    def test_reset_fails_when_paths_not_exercised(self):
+        with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[PMU_A]), \
+                self._common(self._reset_trace(0, 0, 0)):
+            with self.assertRaises(GLTTestFail):
+                cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
+
+    def test_reset_skips_without_devices(self):
+        with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[]):
+            with self.assertRaises(GLTTestSkip):
+                cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
