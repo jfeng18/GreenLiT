@@ -177,7 +177,7 @@ class TestCspmuObservationalTests(GLTTestBase):
 
     def test_filter2_passes_on_matching_retval(self):
         with self.mock.patch.object(cspmu, "_rc_devices", return_value=[PMU_A]), \
-                self._common("cspmu_f2: (nv_cspmu_event_filter2) retval=0x15"):
+                self._common("cspmu_f2: (nv_cspmu_event_filter2) arg1=0x15"):
             cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
 
     def test_filter2_fails_when_probe_never_fires(self):
@@ -188,7 +188,7 @@ class TestCspmuObservationalTests(GLTTestBase):
 
     def test_filter2_fails_on_value_mismatch(self):
         with self.mock.patch.object(cspmu, "_rc_devices", return_value=[PMU_A]), \
-                self._common("cspmu_f2: (nv_cspmu_event_filter2) retval=0x0"):
+                self._common("cspmu_f2: (nv_cspmu_event_filter2) arg1=0x0"):
             with self.assertRaises(GLTTestFail):
                 cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
 

@@ -310,7 +310,7 @@ def test_cspmu_filter2_abi(_, logger):
         trace = _trace_read()
     finally:
         _kprobe_remove("cspmu_f2")
-    hits = re.findall(r"cspmu_f2:.*?retval=(0x[0-9a-fA-F]+|\d+)", trace)
+    hits = re.findall(r"cspmu_f2:.*?arg1=(0x[0-9a-fA-F]+|\d+)", trace)
     logger.info("filter2 kretprobe hits: %s", hits)
     if not hits:
         GLTCore.GLTTestResult.fail(
