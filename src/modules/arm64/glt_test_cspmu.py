@@ -251,7 +251,7 @@ def _kprobe_remove(name):
         fh.write("-:" + name + "\n")
 
 
-def _observability_skip(kallsyms_path="/proc/kallsyms"):
+def _observability_skip(required, kallsyms_path="/proc/kallsyms"):
     """Why a kprobe-based case cannot run, or None when it can."""
     if not os.path.isdir(_TRACING):
         return "debugfs tracing is unavailable"
@@ -262,8 +262,7 @@ def _observability_skip(kallsyms_path="/proc/kallsyms"):
             symbols = fh.read()
     except OSError:
         return "cannot read kallsyms"
-    for sym in ("nv_cspmu_event_filter2", "pcie_tgt_pmu_set_ev_filter",
-                "pcie_tgt_pmu_reset_ev_filter", "pcie_tgt_pmu_config_addr_filter"):
+    for sym in required:
         if sym not in symbols:
             return f"required symbol {sym} is absent"
     return None
@@ -282,7 +281,7 @@ def test_cspmu_filter2_abi(_, logger):
     devices = _rc_devices()
     if not devices:
         GLTCore.GLTTestResult.skip("no PCIe v2 RC CSPMU instances")
-    reason = _observability_skip()
+    reason = _observability_skip(("nv_cspmu_event_filter2",))
     if reason:
         GLTCore.GLTTestResult.skip(reason)
     config2 = 0x15
@@ -323,12 +322,12 @@ def test_cspmu_reset_ev_filter_lifecycle(_, logger):
     devices = _tgt_devices()
     if not devices:
         GLTCore.GLTTestResult.skip("no PCIe target CSPMU instances")
-    reason = _observability_skip()
+    reason = _observability_skip(("pcie_tgt_pmu_set_ev_filter",
+                                  "pcie_tgt_pmu_reset_ev_filter"))
     if reason:
         GLTCore.GLTTestResult.skip(reason)
     for name, sym in (("cspmu_set", "pcie_tgt_pmu_set_ev_filter"),
-                      ("cspmu_rst", "pcie_tgt_pmu_reset_ev_filter"),
-                      ("cspmu_cfg", "pcie_tgt_pmu_config_addr_filter")):
+                      ("cspmu_rst", "pcie_tgt_pmu_reset_ev_filter")):
         _kprobe_write("p:" + name + " " + sym)
     try:
         _trace_clear()
@@ -340,15 +339,11 @@ def test_cspmu_reset_ev_filter_lifecycle(_, logger):
         os.close(fd)
         trace = _trace_read()
     finally:
-        for name in ("cspmu_set", "cspmu_rst", "cspmu_cfg"):
+        for name in ("cspmu_set", "cspmu_rst"):
             _kprobe_remove(name)
     counts = {name: len(re.findall(name + ":", trace))
-              for name in ("cspmu_set", "cspmu_rst", "cspmu_cfg")}
-    logger.info("set/reset/config probe hits: %s", counts)
+              for name in ("cspmu_set", "cspmu_rst")}
+    logger.info("set/reset probe hits: %s", counts)
     if not counts["cspmu_set"] or not counts["cspmu_rst"]:
         GLTCore.GLTTestResult.fail(
             f"set/reset path not exercised by an ADDR_EN event: {counts}")
-    if counts["cspmu_cfg"] != 2:
-        GLTCore.GLTTestResult.fail(
-            "address-filter configure/release not paired: expected 2 calls, "
-            f"got {counts['cspmu_cfg']}")

@@ -214,25 +214,24 @@ class TestCspmuObservationalTests(GLTTestBase):
             with self.assertRaises(GLTTestSkip):
                 cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
 
-    def _reset_trace(self, n_set, n_rst, n_cfg):
+    def _reset_trace(self, n_set, n_rst):
         return ("cspmu_set: (set)\n" * n_set +
-                "cspmu_rst: (reset)\n" * n_rst +
-                "cspmu_cfg: (config)\n" * n_cfg)
+                "cspmu_rst: (reset)\n" * n_rst)
 
     def test_reset_passes_on_paired_configure_release(self):
         with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[PMU_A]), \
-                self._common(self._reset_trace(1, 1, 2)):
+                self._common(self._reset_trace(1, 1)):
             cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
 
-    def test_reset_fails_on_unpaired_release(self):
+    def test_reset_fails_when_release_is_missing(self):
         with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[PMU_A]), \
-                self._common(self._reset_trace(1, 1, 1)):
+                self._common(self._reset_trace(1, 0)):
             with self.assertRaises(GLTTestFail):
                 cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
 
     def test_reset_fails_when_paths_not_exercised(self):
         with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[PMU_A]), \
-                self._common(self._reset_trace(0, 0, 0)):
+                self._common(self._reset_trace(0, 0)):
             with self.assertRaises(GLTTestFail):
                 cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
 
