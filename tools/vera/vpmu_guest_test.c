@@ -8,6 +8,7 @@
  */
 #define _GNU_SOURCE
 #include <linux/perf_event.h>
+#include <linux/reboot.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <fcntl.h>
@@ -73,6 +74,13 @@ static void putu(uint64_t v)
 	puts_(buf + i + 1);
 }
 
+static void poweroff(void)
+{
+	SC4(__NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+	    LINUX_REBOOT_CMD_POWER_OFF, 0);
+	SC1(__NR_exit, 0);
+}
+
 static void fail(const char *what, long err)
 {
 	puts_("FAIL ");
@@ -80,7 +88,7 @@ static void fail(const char *what, long err)
 	puts_(" err=");
 	putu((uint64_t)(err < 0 ? -err : err));
 	puts_("\n");
-	SC1(__NR_exit, 1);
+	poweroff();
 }
 
 static volatile sig_atomic_t overflows;
@@ -173,7 +181,9 @@ static void test_overflow(void)
 
 void _start(void)
 {
+	puts_("=== VPMU_GUEST_BEGIN ===\n");
 	test_count();
 	test_overflow();
-	SC1(__NR_exit, 0);
+	puts_("=== VPMU_GUEST_END ===\n");
+	poweroff();
 }
