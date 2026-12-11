@@ -256,6 +256,10 @@ def _trace_clear():
 
 
 def _kprobe_remove(name):
+    """Disable then delete a probe; deleting an enabled probe returns EBUSY."""
+    with open(os.path.join(_TRACING, "events", "kprobes", name, "enable"),
+              "w", encoding="ascii") as fh:
+        fh.write("0\n")
     with open(os.path.join(_TRACING, "kprobe_events"), "r+",
               encoding="ascii") as fh:
         fh.write("-:" + name + "\n")
