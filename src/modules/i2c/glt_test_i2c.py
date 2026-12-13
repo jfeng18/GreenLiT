@@ -204,8 +204,9 @@ def _run_ipmitool_mc_info(logger, timeout_seconds=_I2C_ACPI_RUNTIME_PM_COMMAND_T
     started = time.monotonic()
     try:
         # Use shell=False to prevent command injection (CWE-78)
+        # -N/-R apply to LAN interfaces; the subprocess deadline bounds open/SSIF.
         result = subprocess.run(
-            ["ipmitool", "-N", "45", "-R", "1", "mc", "info"], capture_output=True,
+            ["ipmitool", "mc", "info"], capture_output=True,
             shell=False, text=True, check=False,
             timeout=timeout_seconds
         )

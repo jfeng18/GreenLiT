@@ -20,7 +20,7 @@ YELLOW='\033[0;33m'
 NC='\033[0m'
 
 MODULE_LOADED_BY_US=0
-HASH_ALG=""  # Detected hash algorithm (sha256 or sha384)
+HASH_ALG=""  # Allocated PCR bank selected for tests (sha256 or sha384)
 
 # SOC ID to platform name mapping
 declare -A SOC_ID_TO_NAME
@@ -134,18 +134,18 @@ check_tpm_tools() {
 }
 
 detect_hash_algorithm() {
-    # Detect which hash algorithm the TPM supports
-    local algos
-    algos=$(tpm2_getcap algorithms 2>/dev/null) || log_fail "Failed to get TPM algorithms"
+    # Select an allocated PCR bank, not merely an algorithm the TPM advertises.
+    local pcrs
+    pcrs=$(tpm2_getcap pcrs 2>/dev/null) || log_fail "Failed to get TPM PCR banks"
 
-    if echo "$algos" | grep -qw "sha384"; then
+    if echo "$pcrs" | grep -Eq '^[[:space:]]*-[[:space:]]*sha384:[[:space:]]*\[[[:space:]]*[0-9]'; then
         HASH_ALG="sha384"
-        log_info "Using SHA384 hash algorithm"
-    elif echo "$algos" | grep -qw "sha256"; then
+        log_info "Using allocated SHA384 PCR bank"
+    elif echo "$pcrs" | grep -Eq '^[[:space:]]*-[[:space:]]*sha256:[[:space:]]*\[[[:space:]]*[0-9]'; then
         HASH_ALG="sha256"
-        log_info "Using SHA256 hash algorithm (SHA384 not supported)"
+        log_info "Using allocated SHA256 PCR bank"
     else
-        log_fail "TPM does not support SHA256 or SHA384"
+        log_fail "TPM has no allocated SHA256 or SHA384 PCR bank"
     fi
 }
 
@@ -333,10 +333,15 @@ main() {
     check_tpm_tools
     detect_hash_algorithm
     test_tpm_access
+    if [ "${TEGRA410_TPM_ALLOW_DESTRUCTIVE:-0}" != "1" ]; then
+        log_skip "TPM clear/PCR write tests require TEGRA410_TPM_ALLOW_DESTRUCTIVE=1"
+    fi
     run_qspi_tpm_tests
 
     log_info "=========================================="
     log_pass "All TPM tests passed successfully"
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

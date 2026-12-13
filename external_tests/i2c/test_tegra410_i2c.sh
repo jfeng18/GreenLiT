@@ -24,6 +24,7 @@ TESTS_FAILED=0
 TESTS_SKIPPED=0
 TESTS_WARNING=0
 READ_INCONCLUSIVE=0
+SCAN_INCONCLUSIVE=0
 
 # Configuration
 VERBOSE=0
@@ -445,8 +446,8 @@ Environment:
         Comma-separated bus:0xaddr:0xregister entries. Level 3 reads only
         these explicitly authorized targets and is inconclusive without them.
     TEGRA410_I2C_BUSES
-        Optional comma-separated bus numbers to limit active scanning to
-        explicitly authorized buses. Invalid, duplicate, or undetected buses fail.
+        Comma-separated bus numbers allowed for active Level 2 scanning.
+        Without this allowlist or --bus, scanning is explicitly skipped.
 
 Examples:
     $0                  # Run all tests (level 3)
@@ -579,9 +580,14 @@ main() {
         fi
     fi
 
-    # Level 2: Scanning
+    # Level 2: Scanning requires an explicit bus or an operator allowlist.
     if [ "$TEST_LEVEL" -ge 2 ]; then
-        test_level2_scanning "${buses[@]}"
+        if [ -z "$SPECIFIC_BUS" ] && [ -z "${TEGRA410_I2C_BUSES:-}" ]; then
+            print_result SKIP "Device scanning requires --bus or TEGRA410_I2C_BUSES; no unscoped scan was attempted"
+            SCAN_INCONCLUSIVE=1
+        else
+            test_level2_scanning "${buses[@]}"
+        fi
     fi
     
     # Level 3: Read operations
@@ -614,6 +620,9 @@ print_summary() {
     if [ $TESTS_FAILED -gt 0 ]; then
         print_color "$RED" "Result: FAIL"
         exit 1
+    elif [ $SCAN_INCONCLUSIVE -gt 0 ]; then
+        print_color "$YELLOW" "Result: SKIP (inconclusive scan/read coverage)"
+        exit 4
     elif [ $READ_INCONCLUSIVE -gt 0 ]; then
         print_color "$YELLOW" "Result: SKIP (inconclusive read coverage)"
         exit 4

@@ -115,6 +115,7 @@ class Tegra410I2cShellTest(unittest.TestCase):
             "PATH": f"{self.fake_bin}:{self.safe_bin}",
             "TEGRA410_I2C_SYSFS_ROOT": str(self.sysfs),
             "TEGRA410_I2C_READ_TARGETS": targets,
+            "TEGRA410_I2C_BUSES": "1",
             "FAKE_I2CGET_LOG": str(self.get_log),
         })
         if extra_env:
@@ -141,6 +142,19 @@ class Tegra410I2cShellTest(unittest.TestCase):
         self.assertIn("Result: PASS", result.stdout)
         self.assertIn("Scan completed, 2 device(s) detected", result.stdout)
         self.assertNotIn("integer expression expected", result.stderr)
+        self.assertEqual(self.read_calls(), ["-y 1 80 0"])
+
+    def test_unscoped_scan_is_skipped(self):
+        result = self.run_suite(targets="", extra_env={"TEGRA410_I2C_BUSES": ""})
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("requires --bus or TEGRA410_I2C_BUSES", result.stdout)
+        self.assertNotIn("Scanning i2c-", result.stdout)
+        self.assertEqual(self.read_calls(), [])
+
+    def test_specific_bus_authorizes_scan(self):
+        result = self.run_suite(args=("--bus", "1"), extra_env={"TEGRA410_I2C_BUSES": ""})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Scanning i2c-1", result.stdout)
         self.assertEqual(self.read_calls(), ["-y 1 80 0"])
 
     def test_allowed_buses_limit_active_scanning(self):

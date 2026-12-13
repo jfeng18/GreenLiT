@@ -236,13 +236,35 @@ def _kprobe_write(spec):
     enable write the probe never fires and the case would report a bogus
     "stimulus never reached" failure.
     """
+    name = spec.split()[0].split(":", 1)[1]  # strip the r:/p: prefix
     with open(os.path.join(_TRACING, "kprobe_events"), "r+",
               encoding="ascii") as fh:
         fh.write(spec + "\n")
-    name = spec.split()[0].split(":", 1)[1]  # strip the r:/p: prefix
-    with open(os.path.join(_TRACING, "events", "kprobes", name, "enable"),
-              "w", encoding="ascii") as fh:
-        fh.write("1\n")
+    try:
+        with open(os.path.join(_TRACING, "events", "kprobes", name, "enable"),
+                  "w", encoding="ascii") as fh:
+            fh.write("1\n")
+    except Exception as enable_error:
+        try:
+            with open(os.path.join(_TRACING, "kprobe_events"), "r+",
+                      encoding="ascii") as fh:
+                fh.write("-:" + name + "\n")
+        except Exception as rollback_error:
+            raise RuntimeError(
+                f"failed to enable {name}: {enable_error}; "
+                f"rollback failed: {rollback_error}") from enable_error
+        raise
+
+
+def _kprobe_remove_all(names):
+    """Remove each established probe and return all cleanup errors."""
+    errors = []
+    for name in reversed(names):
+        try:
+            _kprobe_remove(name)
+        except OSError as exc:
+            errors.append(f"cleanup {name}: {exc}")
+    return errors
 
 
 def _trace_read():
@@ -299,28 +321,36 @@ def test_cspmu_filter2_abi(_, logger):
     if reason:
         GLTCore.GLTTestResult.skip(reason)
     config2 = 0x15
-    _kprobe_write("r:cspmu_f2 nv_cspmu_event_filter2 $retval")
+    created = False
+    bad = []
     try:
-        _trace_clear()
-        fd = _perf_event_open(devices[0], _V2_RD_BYTES, 0, config2)
-        if fd < 0:
-            GLTCore.GLTTestResult.fail(
-                f"perf_event_open on {devices[0]} failed with errno {-fd}")
-        os.close(fd)
-        trace = _trace_read()
+        try:
+            _kprobe_write("r:cspmu_f2 nv_cspmu_event_filter2 $retval")
+            created = True
+        except (OSError, RuntimeError) as exc:
+            bad.append(f"filter2 probe setup: {exc}")
+        if created:
+            for device in devices:
+                name = os.path.basename(device)
+                _trace_clear()
+                fd = _perf_event_open(device, _V2_RD_BYTES, 0, config2)
+                if fd < 0:
+                    bad.append(f"{name}: perf_event_open errno={-fd}")
+                    continue
+                os.close(fd)
+                trace = _trace_read()
+                hits = re.findall(r"cspmu_f2:.*?arg1=(0x[0-9a-fA-F]+|\d+)", trace)
+                logger.info("%s filter2 kretprobe hits: %s", name, hits)
+                expected = config2 & _V2_FILTER2_ID_MASK
+                if not hits:
+                    bad.append(f"{name}: nv_cspmu_event_filter2 was not called")
+                elif not any(int(h, 0) == expected for h in hits):
+                    bad.append(f"{name}: expected {expected:#x}, got {hits}")
     finally:
-        _kprobe_remove("cspmu_f2")
-    hits = re.findall(r"cspmu_f2:.*?arg1=(0x[0-9a-fA-F]+|\d+)", trace)
-    logger.info("filter2 kretprobe hits: %s", hits)
-    if not hits:
-        GLTCore.GLTTestResult.fail(
-            "nv_cspmu_event_filter2 was not called for a config2 event; "
-            "the stimulus never reached the driver")
-    expected = config2 & _V2_FILTER2_ID_MASK
-    if any(int(h, 0) == expected for h in hits):
-        return
-    GLTCore.GLTTestResult.fail(
-        f"filter2 computed value mismatch: expected {expected:#x}, got {hits}")
+        if created:
+            bad.extend(_kprobe_remove_all(("cspmu_f2",)))
+    if bad:
+        GLTCore.GLTTestResult.fail("; ".join(bad))
 
 
 @GLTCore.GLTTestAttr()
@@ -340,24 +370,34 @@ def test_cspmu_reset_ev_filter_lifecycle(_, logger):
                                   "pcie_tgt_pmu_reset_ev_filter"))
     if reason:
         GLTCore.GLTTestResult.skip(reason)
-    for name, sym in (("cspmu_set", "pcie_tgt_pmu_set_ev_filter"),
-                      ("cspmu_rst", "pcie_tgt_pmu_reset_ev_filter")):
-        _kprobe_write("p:" + name + " " + sym)
+    created = []
+    bad = []
     try:
-        _trace_clear()
-        fd = _perf_event_open(devices[0], _TGT_ADDR_EN_CONFIG | _TGT_RD_BYTES,
-                              0x100000000, 0xffffffff)
-        if fd < 0:
-            GLTCore.GLTTestResult.fail(
-                f"perf_event_open on {devices[0]} failed with errno {-fd}")
-        os.close(fd)
-        trace = _trace_read()
+        for name, sym in (("cspmu_set", "pcie_tgt_pmu_set_ev_filter"),
+                          ("cspmu_rst", "pcie_tgt_pmu_reset_ev_filter")):
+            try:
+                _kprobe_write("p:" + name + " " + sym)
+                created.append(name)
+            except (OSError, RuntimeError) as exc:
+                bad.append(f"{name} probe setup: {exc}")
+                break
+        if len(created) == 2:
+            for device in devices:
+                name = os.path.basename(device)
+                _trace_clear()
+                fd = _perf_event_open(device, _TGT_ADDR_EN_CONFIG | _TGT_RD_BYTES,
+                                      0x100000000, 0xffffffff)
+                if fd < 0:
+                    bad.append(f"{name}: perf_event_open errno={-fd}")
+                    continue
+                os.close(fd)
+                trace = _trace_read()
+                counts = {probe: len(re.findall(probe + ":", trace))
+                          for probe in ("cspmu_set", "cspmu_rst")}
+                logger.info("%s set/reset probe hits: %s", name, counts)
+                if not counts["cspmu_set"] or counts["cspmu_set"] != counts["cspmu_rst"]:
+                    bad.append(f"{name}: unpaired set/reset {counts}")
     finally:
-        for name in ("cspmu_set", "cspmu_rst"):
-            _kprobe_remove(name)
-    counts = {name: len(re.findall(name + ":", trace))
-              for name in ("cspmu_set", "cspmu_rst")}
-    logger.info("set/reset probe hits: %s", counts)
-    if not counts["cspmu_set"] or not counts["cspmu_rst"]:
-        GLTCore.GLTTestResult.fail(
-            f"set/reset path not exercised by an ADDR_EN event: {counts}")
+        bad.extend(_kprobe_remove_all(created))
+    if bad:
+        GLTCore.GLTTestResult.fail("; ".join(bad))

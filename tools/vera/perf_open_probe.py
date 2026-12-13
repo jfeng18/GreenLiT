@@ -15,7 +15,8 @@ import argparse
 import ctypes
 import os
 
-SYS_PERF_EVENT_OPEN = 364  # arm64
+SYS_GETPID = 172  # arm64
+SYS_PERF_EVENT_OPEN = 241  # arm64
 
 
 class PerfEventAttr(ctypes.Structure):
@@ -79,7 +80,7 @@ def main():
     libc.syscall.restype = ctypes.c_long
     # Self-check first: a known syscall must return the right value, otherwise
     # the probe's failure says something about the wrapper, not the kernel.
-    if libc.syscall(ctypes.c_long(172)) != os.getpid():  # __NR_getpid, arm64
+    if libc.syscall(ctypes.c_long(SYS_GETPID)) != os.getpid():
         raise SystemExit("the syscall wrapper is broken; its result is meaningless")
     fd = libc.syscall(ctypes.c_long(SYS_PERF_EVENT_OPEN), ctypes.byref(attr),
                       ctypes.c_long(-1), ctypes.c_long(args.cpu),

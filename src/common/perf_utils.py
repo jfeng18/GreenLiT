@@ -165,8 +165,9 @@ def _extract_perf_test_names(perf_test_list_output: str) -> set[str]:
         if not stripped:
             continue
 
-        if ":" in stripped:
-            names.add(stripped.split(":", 1)[1].strip())
+        match = re.match(r"^\d+(?::\d+)*:\s*(.+)$", stripped)
+        if match:
+            names.add(match.group(1).strip())
         else:
             names.add(stripped)
 
@@ -566,7 +567,7 @@ def run_perf_test_candidates(
             reason or f"perf test list returned {list_result.returncode}",
         )
 
-    available_tests = _extract_perf_test_names(list_result.stdout or "")
+    available_tests = _extract_perf_test_names(list_result.stdout or list_result.stderr or "")
     for candidate in candidate_names:
         if _candidate_matches(candidate, available_tests):
             return _run_perf_test(perf_cmd, candidate)

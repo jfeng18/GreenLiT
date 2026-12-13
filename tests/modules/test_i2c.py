@@ -433,10 +433,11 @@ class TestI2cAcpiRuntimePm(GLTTestBase):
             ["ipmitool", "mc", "info"], 0, stdout="Device Available          : yes\n",
             stderr="",
         )
-        with mock.patch.object(i2c_tests.subprocess, "run", return_value=completed), \
+        with mock.patch.object(i2c_tests.subprocess, "run", return_value=completed) as run, \
                 mock.patch.object(i2c_tests.time, "monotonic", side_effect=[10.0, 10.25]):
             ready, _ = i2c_tests._run_ipmitool_mc_info(logger, timeout_seconds=3)
         self.assertTrue(ready)
+        self.assertEqual(run.call_args.args[0], ["ipmitool", "mc", "info"])
         self.assertIn("elapsed=%.3fs", logger.info.call_args.args[0])
         self.assertEqual(logger.info.call_args.args[1:4], (0, 0.25, 3))
 

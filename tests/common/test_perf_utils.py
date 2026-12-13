@@ -606,6 +606,28 @@ class TestPerfUtils(GLTTestBase):  # pylint: disable=too-many-public-methods
         self.assertEqual(result.test_name, "Parsing of all PMU events from sysfs")
 
     @GLTTestBase.unittest.mock.patch("common.perf_utils.subprocess.run")
+    def test_run_perf_test_candidates_accepts_colon_nested_pmu_id(self, mock_run):
+        """Perf's numeric-colon subtest IDs are stripped before name matching."""
+        mock_run.side_effect = [
+            self._completed(
+                stderr=(
+                    "  6: Parse event definition strings\n"
+                    "  6:2: Parsing of all PMU events from sysfs\n"
+                )
+            ),
+            self._completed(
+                stderr="  6.2: Parsing of all PMU events from sysfs           : Ok\n"
+            ),
+        ]
+
+        result = run_perf_test_candidates(
+            ["perf all PMU test", "Parsing of all PMU events from sysfs"]
+        )
+
+        self.assertEqual(result.status, PerfTestStatus.PASS)
+        self.assertEqual(result.test_name, "Parsing of all PMU events from sysfs")
+
+    @GLTTestBase.unittest.mock.patch("common.perf_utils.subprocess.run")
     def test_run_perf_test_candidates_uses_supplied_perf_command(self, mock_run):
         """Both selftest discovery and execution use the resolved perf command."""
         mock_run.side_effect = [

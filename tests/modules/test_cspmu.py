@@ -168,8 +168,12 @@ class TestCspmuObservationalTests(GLTTestBase):
                                                    return_value=None))
         stack.enter_context(self.mock.patch.object(cspmu, "_perf_event_open",
                                                    return_value=7))
-        stack.enter_context(self.mock.patch.object(cspmu, "_trace_read",
-                                                   return_value=trace))
+        if isinstance(trace, list):
+            stack.enter_context(self.mock.patch.object(cspmu, "_trace_read",
+                                                       side_effect=trace))
+        else:
+            stack.enter_context(self.mock.patch.object(cspmu, "_trace_read",
+                                                       return_value=trace))
         for name in ("_kprobe_write", "_kprobe_remove", "_trace_clear"):
             stack.enter_context(self.mock.patch.object(cspmu, name))
         stack.enter_context(self.mock.patch.object(cspmu.os, "close"))
@@ -179,6 +183,24 @@ class TestCspmuObservationalTests(GLTTestBase):
         with self.mock.patch.object(cspmu, "_rc_devices", return_value=[PMU_A]), \
                 self._common("cspmu_f2: (nv_cspmu_event_filter2) arg1=0x15"):
             cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
+
+    def test_filter2_checks_every_rc(self):
+        trace = "cspmu_f2: (nv_cspmu_event_filter2) arg1=0x15"
+        with self.mock.patch.object(cspmu, "_rc_devices", return_value=[PMU_A, PMU_B]), \
+                self._common([trace, trace]):
+            cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
+            self.assertEqual(cspmu._perf_event_open.call_count, 2)
+            self.assertEqual(cspmu._trace_clear.call_count, 2)
+
+    def test_filter2_reports_failure_on_later_rc(self):
+        good = "cspmu_f2: (nv_cspmu_event_filter2) arg1=0x15"
+        bad = "cspmu_f2: (nv_cspmu_event_filter2) arg1=0x0"
+        with self.mock.patch.object(cspmu, "_rc_devices", return_value=[PMU_A, PMU_B]), \
+                self._common([good, bad]):
+            with self.assertRaises(GLTTestFail) as raised:
+                cspmu.test_cspmu_filter2_abi(None, self.mock_logger)
+            self.assertIn(os.path.basename(PMU_B), str(raised.exception))
+            self.assertEqual(cspmu._perf_event_open.call_count, 2)
 
     def test_filter2_fails_when_probe_never_fires(self):
         with self.mock.patch.object(cspmu, "_rc_devices", return_value=[PMU_A]), \
@@ -223,6 +245,21 @@ class TestCspmuObservationalTests(GLTTestBase):
                 self._common(self._reset_trace(1, 1)):
             cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
 
+    def test_reset_checks_every_tgt(self):
+        with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[PMU_A, PMU_B]), \
+                self._common([self._reset_trace(1, 1), self._reset_trace(1, 1)]):
+            cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
+            self.assertEqual(cspmu._perf_event_open.call_count, 2)
+            self.assertEqual(cspmu._trace_clear.call_count, 2)
+
+    def test_reset_rejects_unpaired_counts_on_later_tgt(self):
+        with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[PMU_A, PMU_B]), \
+                self._common([self._reset_trace(1, 1), self._reset_trace(2, 1)]):
+            with self.assertRaises(GLTTestFail) as raised:
+                cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
+            self.assertIn(os.path.basename(PMU_B), str(raised.exception))
+            self.assertEqual(cspmu._perf_event_open.call_count, 2)
+
     def test_reset_fails_when_release_is_missing(self):
         with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[PMU_A]), \
                 self._common(self._reset_trace(1, 0)):
@@ -234,6 +271,32 @@ class TestCspmuObservationalTests(GLTTestBase):
                 self._common(self._reset_trace(0, 0)):
             with self.assertRaises(GLTTestFail):
                 cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
+
+    def test_reset_second_setup_failure_cleans_first_probe(self):
+        with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[PMU_A]), \
+                self._common(""):
+            cspmu._kprobe_write.side_effect = [None, OSError("enable failed")]
+            with self.assertRaises(GLTTestFail):
+                cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
+            cspmu._kprobe_remove.assert_called_once_with("cspmu_set")
+
+    def test_reset_cleanup_continues_after_first_remove_error(self):
+        with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[PMU_A]), \
+                self._common(self._reset_trace(1, 1)):
+            cspmu._kprobe_remove.side_effect = [OSError("busy"), None]
+            with self.assertRaises(GLTTestFail):
+                cspmu.test_cspmu_reset_ev_filter_lifecycle(None, self.mock_logger)
+            self.assertEqual(cspmu._kprobe_remove.call_args_list,
+                             [self.mock.call("cspmu_rst"), self.mock.call("cspmu_set")])
+
+    def test_kprobe_write_rolls_back_registration_when_enable_fails(self):
+        opener = self.mock.mock_open()
+        opener.return_value.write.side_effect = [None, OSError("enable failed"), None]
+        with self.mock.patch("builtins.open", opener):
+            with self.assertRaises(OSError):
+                cspmu._kprobe_write("p:cspmu_test example_symbol")
+        self.assertEqual(opener.return_value.write.call_args_list[-1].args[0],
+                         "-:cspmu_test\n")
 
     def test_reset_skips_without_devices(self):
         with self.mock.patch.object(cspmu, "_tgt_devices", return_value=[]):
