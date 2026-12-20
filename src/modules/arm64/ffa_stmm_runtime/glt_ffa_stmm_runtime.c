@@ -12,8 +12,10 @@
  * https://github.com/NVIDIA/edk2-nvidia/blob/e1d1a17337c6331c71ba12aeb4928dbddaf0add6/Silicon/NVIDIA/NVIDIA.dec#L250
  */
 #include <linux/arm_ffa.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/errno.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
@@ -23,6 +25,7 @@
 
 #define GLT_FFA_STMM_PROC "glt_ffa_stmm_runtime"
 #define GET_MM_NS_BUFFER_FID 1UL
+#define BUSY_TIMEOUT_MS 2000
 /*
  * Packed AArch64 EFI_GUID(16) + UINTN(8) + Data[1], not Data's offset (24):
  * https://github.com/tianocore/edk2/blob/1e1fb123c84b5898bbb3cca127f97ab1c237bccd/MdePkg/Include/Protocol/MmCommunication.h#L14
@@ -51,6 +54,10 @@ struct query_result {
 	bool req2_supported;
 	bool api_available;
 	bool query_attempted;
+	unsigned int attempts;
+	unsigned int busy_retries;
+	u64 first_success_latency_ns;
+	u64 total_latency_ns;
 	int api_rc;
 	bool response_received;
 	unsigned long service_status;
@@ -91,6 +98,8 @@ static void query_documented_buffers_service(void)
 	};
 	struct ffa_device *ffa_dev;
 	struct device *dev;
+	ktime_t start = ktime_get();
+	ktime_t stop = ktime_add(start, ms_to_ktime(BUSY_TIMEOUT_MS));
 
 	uuid_copy(&result.uuid, &buffers_uuid);
 	result.partition_id = partition_id;
@@ -127,9 +136,25 @@ static void query_documented_buffers_service(void)
 	if (!result.api_available)
 		goto unlock_put;
 
-	/* Exactly one request; all other thirteen request words remain zero. */
+	/* Match the upstream TPM shared-SP retry policy without changing other errors. */
 	result.query_attempted = true;
-	result.api_rc = ffa_dev->ops->msg_ops->sync_send_receive2(ffa_dev, &message);
+	for (;;) {
+		result.attempts++;
+		memzero_explicit(&message, sizeof(message));
+		message.data[0] = GET_MM_NS_BUFFER_FID;
+		result.api_rc = ffa_dev->ops->msg_ops->sync_send_receive2(ffa_dev, &message);
+		if (result.api_rc != -EBUSY) {
+			if (!result.api_rc)
+				result.first_success_latency_ns =
+					ktime_to_ns(ktime_sub(ktime_get(), start));
+			break;
+		}
+		result.busy_retries++;
+		usleep_range(50, 100);
+		if (ktime_after(ktime_get(), stop))
+			break;
+	}
+	result.total_latency_ns = ktime_to_ns(ktime_sub(ktime_get(), start));
 	result.stage = "api_error";
 	if (result.api_rc)
 		goto unlock_put;
@@ -152,15 +177,19 @@ clear_message:
 
 static int result_show(struct seq_file *seq, void *unused)
 {
-	seq_puts(seq, "schema_version=2\nevidence_kind=running_kernel_ffa_multi_uuid\n");
+	seq_puts(seq, "schema_version=3\nevidence_kind=running_kernel_ffa_multi_uuid\n");
 	seq_printf(seq, "run_id=%s\nkernel_release=%s\ndevice=%s\n",
 		   run_id, init_utsname()->release, device_name);
 	seq_printf(seq, "uuid=%pUb\npartition_id=0x%04x\nproperties=0x%08x\n",
 		   &result.uuid, result.partition_id, result.properties);
 	seq_printf(seq, "mode_32bit=%u\ndriver_bound=%u\nreq2_supported=%u\n",
 		   result.mode_32bit, result.driver_bound, result.req2_supported);
-	seq_printf(seq, "api_available=%u\nquery_attempted=%u\napi_rc=%d\n",
-		   result.api_available, result.query_attempted, result.api_rc);
+	seq_printf(seq, "api_available=%u\nquery_attempted=%u\nattempts=%u\nbusy_retries=%u\napi_rc=%d\n",
+		   result.api_available, result.query_attempted, result.attempts,
+		   result.busy_retries, result.api_rc);
+	seq_printf(seq, "first_success_latency_us=%llu\ntotal_latency_us=%llu\n",
+		   result.first_success_latency_ns / 1000,
+		   result.total_latency_ns / 1000);
 	seq_printf(seq, "response_received=%u\nservice_status=0x%lx\n",
 		   result.response_received, result.service_status);
 	seq_printf(seq, "base_nonzero=%u\nbuffer_size=%lu\nminimum_size=%lu\n",

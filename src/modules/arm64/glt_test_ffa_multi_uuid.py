@@ -45,6 +45,7 @@ RUNTIME_GUIDANCE = "Check Linux FF-A driver/API support, the firmware service pr
 RESULT_FIELDS = frozenset((
     "schema_version", "evidence_kind", "run_id", "kernel_release", "device", "uuid", "partition_id",
     "properties", "mode_32bit", "driver_bound", "req2_supported", "api_available", "query_attempted",
+    "attempts", "busy_retries", "first_success_latency_us", "total_latency_us",
     "api_rc", "response_received", "service_status", "base_nonzero", "buffer_size", "minimum_size", "stage",
 ))
 
@@ -89,6 +90,23 @@ def _discover_profile(partition_id):
     return _Profile(partition_id, tpm_endpoint, resources[0], buffers[0]), ""
 
 
+def _validate_retry_evidence(values):
+    attempts = int(values["attempts"])
+    busy_retries = int(values["busy_retries"])
+    first_success = int(values["first_success_latency_us"])
+    total_latency = int(values["total_latency_us"])
+    if values["query_attempted"] == "0":
+        valid = attempts == busy_retries == first_success == total_latency == 0
+    else:
+        expected_busy = attempts if values["api_rc"] == "-16" else attempts - 1
+        valid = (
+            attempts >= 1 and busy_retries == expected_busy and first_success <= total_latency
+            and (values["api_rc"] == "0" or first_success == 0)
+        )
+    if not valid:
+        raise RuntimeError("FF-A Buffers result has inconsistent retry evidence")
+
+
 def _parse_probe_result(output, token, release, profile):  # pylint: disable=too-many-branches
     """Require fresh, typed, address-free evidence from the actual kernel query."""
     values = {}
@@ -100,7 +118,7 @@ def _parse_probe_result(output, token, release, profile):  # pylint: disable=too
     if set(values) != RESULT_FIELDS:
         raise RuntimeError("FF-A Buffers result fields are missing or unexpected")
     for key, expected in {
-            "schema_version": "2", "evidence_kind": "running_kernel_ffa_multi_uuid", "run_id": token,
+            "schema_version": "3", "evidence_kind": "running_kernel_ffa_multi_uuid", "run_id": token,
             "kernel_release": release, "device": profile.buffers_endpoint.name, "minimum_size": "25"}.items():
         if values[key] != expected:
             raise RuntimeError(f"FF-A Buffers result has mismatched {key}")
@@ -110,7 +128,9 @@ def _parse_probe_result(output, token, release, profile):  # pylint: disable=too
             raise RuntimeError(f"FF-A Buffers result has invalid {key}")
     for key, pattern in (("properties", r"0x[0-9a-fA-F]{8}"), ("partition_id", r"0x[0-9a-fA-F]{4}"),
                          ("api_rc", r"-?[0-9]+"), ("service_status", r"0x[0-9a-fA-F]{1,16}"),
-                         ("buffer_size", r"[0-9]+")):
+                         ("buffer_size", r"[0-9]+"), ("attempts", r"[0-9]+"),
+                         ("busy_retries", r"[0-9]+"), ("first_success_latency_us", r"[0-9]+"),
+                         ("total_latency_us", r"[0-9]+")):
         if not re.fullmatch(pattern, values[key]):
             raise RuntimeError(f"FF-A Buffers result has invalid {key}")
     try:
@@ -121,11 +141,14 @@ def _parse_probe_result(output, token, release, profile):  # pylint: disable=too
     stage = values["stage"]
     if stage in (
             "device_missing", "device_identity_changed", "device_bound", "req2_unsupported"):
-        if any(values[key] != "0" for key in ("query_attempted", "api_rc", "response_received",
-                                               "base_nonzero", "buffer_size")) or int(values["service_status"], 16):
+        if (any(values[key] != "0" for key in ("query_attempted", "api_rc", "response_received",
+                                                "base_nonzero", "buffer_size", "attempts", "busy_retries",
+                                                "first_success_latency_us", "total_latency_us"))
+                or int(values["service_status"], 16)):
             raise RuntimeError("FF-A Buffers SKIP contains unexpected query execution")
         if stage not in ("device_missing", "device_identity_changed") and not identity_matches:
             raise RuntimeError("FF-A Buffers SKIP has an inconsistent service identity")
+        _validate_retry_evidence(values)
         return "SKIP", (
             f"The compatible public Buffers profile is unavailable: {stage}; messaging coverage is inconclusive"
         )
@@ -146,6 +169,7 @@ def _parse_probe_result(output, token, release, profile):  # pylint: disable=too
                 or (int(values["api_rc"]) != 0) != (stage == "api_error")
                 or (int(values["service_status"], 16) != 0) != (stage == "service_error")):
             raise RuntimeError("FF-A Buffers failure stage has inconsistent query evidence")
+        _validate_retry_evidence(values)
         return "FAIL", (
             f"Public Buffers request failed at {stage}: API {values['api_rc']}, "
             f"service status {values['service_status']}. {RUNTIME_GUIDANCE}"
@@ -156,6 +180,7 @@ def _parse_probe_result(output, token, release, profile):  # pylint: disable=too
                 "query_attempted": "1", "api_rc": "0", "response_received": "1"}
     if any(values[key] != expected for key, expected in required.items()) or int(values["service_status"], 16):
         raise RuntimeError("FF-A Buffers complete stage lacks a successful eligible request and response")
+    _validate_retry_evidence(values)
     if values["base_nonzero"] != "1" or int(values["buffer_size"]) < 25:
         return "FAIL", f"Public Buffers request returned invalid_metadata. {RUNTIME_GUIDANCE}"
     return "PASS", "The real public Buffers UUID returned valid metadata through DIRECT_REQ2"

@@ -23,11 +23,12 @@ RELEASE = "unit-kernel-release"
 def _output(profile, **updates):
     """Serialize fresh, address-free synthetic evidence without hardware values."""
     values = {
-        "schema_version": "2", "evidence_kind": "running_kernel_ffa_multi_uuid", "run_id": TOKEN,
+        "schema_version": "3", "evidence_kind": "running_kernel_ffa_multi_uuid", "run_id": TOKEN,
         "kernel_release": RELEASE, "device": profile.buffers_endpoint.name, "uuid": str(multi.BUFFERS_UUID),
         "partition_id": f"0x{profile.partition_id:04x}", "properties": "0x00000200", "mode_32bit": "0",
-        "driver_bound": "0", "req2_supported": "1", "api_available": "1", "query_attempted": "1", "api_rc": "0",
-        "response_received": "1", "service_status": "0x0", "base_nonzero": "1", "buffer_size": "4096",
+        "driver_bound": "0", "req2_supported": "1", "api_available": "1", "query_attempted": "1",
+        "attempts": "1", "busy_retries": "0", "first_success_latency_us": "1", "total_latency_us": "1",
+        "api_rc": "0", "response_received": "1", "service_status": "0x0", "base_nonzero": "1", "buffer_size": "4096",
         "minimum_size": "25", "stage": "complete",
     }
     values.update(updates)
@@ -42,10 +43,19 @@ def _parse(profile, **updates):
 def _prequery(**updates):
     """Describe a pre-query result with no response or interpreted metadata."""
     values = {
-        "query_attempted": "0", "api_rc": "0", "response_received": "0",
+        "query_attempted": "0", "attempts": "0", "busy_retries": "0",
+        "first_success_latency_us": "0", "total_latency_us": "0",
+        "api_rc": "0", "response_received": "0",
         "service_status": "0x0", "base_nonzero": "0", "buffer_size": "0",
     }
     values.update(updates)
+    if values["query_attempted"] == "1":
+        if "attempts" not in updates:
+            values["attempts"] = "1"
+        if "total_latency_us" not in updates:
+            values["total_latency_us"] = "1"
+        if values["api_rc"] == "-16" and "busy_retries" not in updates:
+            values["busy_retries"] = "1"
     return values
 
 
@@ -205,9 +215,49 @@ def native_fixture(monkeypatch, profile):
 
 def test_parser_accepts_exact_success_and_minimum(profile):
     """Complete eligible API/service success accepts the packed 25-byte minimum."""
-    assert len(multi.RESULT_FIELDS) == 20
+    assert len(multi.RESULT_FIELDS) == 24
     assert _parse(profile)[0] == "PASS"
     assert _parse(profile, buffer_size="25")[0] == "PASS"
+
+
+def test_parser_accepts_actual_busy_retry_success(profile):
+    """Transient shared-SP BUSY retries retain their measured successful completion."""
+    status, _ = _parse(
+        profile, attempts="241", busy_retries="240",
+        first_success_latency_us="24621", total_latency_us="24621",
+    )
+    assert status == "PASS"
+
+
+def test_parser_retains_final_bounded_busy_failure(profile):
+    """A deadline spent entirely on BUSY remains an API failure, never a hidden PASS."""
+    updates = _prequery(
+        stage="api_error", query_attempted="1", api_rc="-16",
+        attempts="20001", busy_retries="20001", total_latency_us="2000001",
+    )
+    status, reason = _parse(profile, **updates)
+    assert status == "FAIL" and "api_error" in reason
+
+
+@pytest.mark.parametrize("updates", [
+    {"attempts": "0", "busy_retries": "0", "first_success_latency_us": "0", "total_latency_us": "0"},
+    {"attempts": "2", "busy_retries": "0"},
+    {"first_success_latency_us": "2", "total_latency_us": "1"},
+    {
+        "stage": "api_error", "api_rc": "-16", "response_received": "0", "base_nonzero": "0",
+        "buffer_size": "0", "attempts": "2", "busy_retries": "1",
+        "first_success_latency_us": "0", "total_latency_us": "2",
+    },
+    {
+        "stage": "api_error", "api_rc": "-5", "response_received": "0", "base_nonzero": "0",
+        "buffer_size": "0", "attempts": "1", "busy_retries": "0",
+        "first_success_latency_us": "1", "total_latency_us": "1",
+    },
+])
+def test_parser_rejects_inconsistent_retry_evidence(profile, updates):
+    """Attempt counts, terminal errors and latency must describe one coherent execution."""
+    with pytest.raises(RuntimeError, match="inconsistent retry evidence"):
+        _parse(profile, **updates)
 
 
 @pytest.mark.parametrize("damage", ["missing", "extra", "address", "duplicate", "separator"])
@@ -230,7 +280,7 @@ def test_parser_rejects_inexact_field_set(profile, damage):
 
 @pytest.mark.parametrize("key,value", [
     ("run_id", "b" * 32), ("kernel_release", "different-release"), ("device", "arm-ffa-99"),
-    ("uuid", str(uuid.UUID(int=1))), ("partition_id", "0x8124"), ("schema_version", "1"),
+    ("uuid", str(uuid.UUID(int=1))), ("partition_id", "0x8124"), ("schema_version", "2"),
     ("evidence_kind", "source-only"), ("minimum_size", "24"),
 ])
 def test_parser_rejects_stale_or_other_identity(profile, key, value):
@@ -252,6 +302,8 @@ def test_parser_rejects_nonbinary_flags(profile, key):
 @pytest.mark.parametrize("key,value", [
     ("properties", "0x200"), ("partition_id", "33059"), ("api_rc", "+0"),
     ("service_status", "0"), ("buffer_size", "-1"), ("uuid", "invalid"),
+    ("attempts", "-1"), ("busy_retries", "1.0"), ("first_success_latency_us", "+1"),
+    ("total_latency_us", "0x1"),
 ])
 def test_parser_rejects_malformed_numeric_or_uuid_fields(profile, key, value):
     """Strict wire types prevent ambiguous status, size and device records."""
@@ -277,7 +329,7 @@ def test_parser_retains_semantic_failure_with_runtime_guidance(profile, stage):
     if stage == "api_missing":
         updates["api_available"] = "0"
     else:
-        updates["query_attempted"] = "1"
+        updates.update(query_attempted="1", attempts="1", total_latency_us="1")
         if stage == "api_error":
             updates["api_rc"] = "-5"
         else:
@@ -312,6 +364,8 @@ def test_parser_prequery_skip_has_no_success_claim(profile, stage):
 @pytest.mark.parametrize("key,value", [
     ("query_attempted", "1"), ("api_rc", "-1"), ("response_received", "1"),
     ("service_status", "0x1"), ("base_nonzero", "1"), ("buffer_size", "1"),
+    ("attempts", "1"), ("busy_retries", "1"), ("first_success_latency_us", "1"),
+    ("total_latency_us", "1"),
 ])
 def test_parser_skip_rejects_query_evidence(profile, key, value):
     """A performed request or metadata cannot be hidden behind pre-query SKIP."""
